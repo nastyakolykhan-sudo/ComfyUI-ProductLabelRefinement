@@ -1084,10 +1084,18 @@ def garbled(crop_u8, M, cover, in_band, cfg, vis=None, in_box=None, ink_rgb=None
 def _garbled_mixed(crop_u8, M, in_band, cfg, vis, text):
     """Mixed print, text only: the generated dark letters removed and the dark lines' inks read, then the light ones
     on that result; one info for composite() (k per pixel: below 1 on the dark lines, above on the light)."""
-    fd, idk, rd = _garbled(crop_u8, M, text["cover_dark"], in_band, _sub(cfg, "dark"), vis, None, None, text["dark"])
+    try:
+        fd, idk, rd = _garbled(crop_u8, M, text["cover_dark"], in_band, _sub(cfg, "dark"), vis, None, None,
+                               text["dark"])
+    except InkError as e:
+        return _garbled_one(crop_u8, M, in_band, cfg, vis, text, "light", e)
     mid = np.clip(np.round(im.lin_to_srgb(np.clip(fd, 0, 1)) * 255), 0, 255).astype(np.uint8)
     mid[~M] = crop_u8[~M]
-    fl, il, rl = _garbled(mid, M, text["cover_light"], in_band, _sub(cfg, "light"), vis, None, None, text["light"])
+    try:
+        fl, il, rl = _garbled(mid, M, text["cover_light"], in_band, _sub(cfg, "light"), vis, None, None,
+                              text["light"])
+    except InkError as e:
+        return _garbled_one(crop_u8, M, in_band, cfg, vis, text, "dark", e, (fd, idk, rd))
     a_d, a_l = idk["alpha"], il["alpha"]
     kd = np.broadcast_to(np.asarray(idk["k"], float), fl.shape)
     kl = np.broadcast_to(np.asarray(il["k"], float), fl.shape)
@@ -1109,6 +1117,25 @@ def _garbled_mixed(crop_u8, M, in_band, cfg, vis, text):
     rep = {"mixed_fill": {"dark": rd, "light": rl}, "garbled_px": rd["garbled_px"] + rl["garbled_px"],
            "filled_px": rd["filled_px"] + rl["filled_px"], "ink_k": [rd["ink_k"], rl["ink_k"]]}
     return fl, info, rep
+
+
+def _garbled_one(crop_u8, M, in_band, cfg, vis, text, pol, err, done=None):
+    """Mixed print where the frame shows no garbled print of one polarity (pitfall 123): the packshot's "lines" of
+    that polarity aren't print the generator drew (a clear glass bottle's glints and edges, the gaps between its dark
+    letters, counted as light glyphs), so they're dropped and the other polarity's pass is the fill on its own (its
+    cover is the one composited and checked: info["cover_used"]). Both passes empty: the error stands.
+    done: that pass's result when it already ran. -> _garbled()'s (filled, info, report)"""
+    other = "dark" if pol == "light" else "light"
+    if done is None:
+        try:
+            done = _garbled(crop_u8, M, text["cover_" + pol], in_band, _sub(cfg, pol), vis, None, None, text[pol])
+        except InkError:
+            raise err
+    f, info, rep = done
+    info["passes"] = [(pol, dict(info))]          # a copy: a dict holding itself sends ComfyUI's output walk round forever
+    info["cover_used"] = text["cover_" + pol]
+    rep = {**rep, "mixed_fill": {pol: rep, other: {"skipped": str(err)}}}
+    return f, info, rep
 
 
 def _garbled(crop_u8, M, cover, in_band, cfg, vis=None, in_box=None, ink_rgb=None, text=None, ref_ink=None,

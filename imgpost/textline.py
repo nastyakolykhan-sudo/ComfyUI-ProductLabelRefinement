@@ -1363,6 +1363,8 @@ def legibility(c, P_s, sl, h):
     ty0, tx0 = max(0, -cy0), max(0, -cx0)
     sy0, sx0 = max(0, cy0), max(0, cx0)
     sy1, sx1 = min(ch, cy0 + T.shape[0]), min(cw, cx0 + T.shape[1])
+    if sy1 <= sy0 or sx1 <= sx0:                     # the line lies outside the window clipped at the frame's border
+        return None                                  # (a negative end would wrap round and copy the wrong slice)
     T[ty0:ty0 + sy1 - sy0, tx0:tx0 + sx1 - sx0] = c[sy0:sy1, sx0:sx1]
     G = P_s[a0 - r:a1 + r, b0 - r:b1 + r]
     raw, at = _ncc_shift(T, G, r)
