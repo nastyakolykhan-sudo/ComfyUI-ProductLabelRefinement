@@ -4,6 +4,22 @@ The video engine's version is `imgvideo.__version__`. It is developed in the Com
 
 Every release passes the video fixtures (`examples/video/regression.json`) at 0 px. Bump the minor version for any change that alters a render (then re-baseline the fixtures and say which), and the patch version for one that doesn't.
 
+## 0.22.0 (2026-12-10)
+
+A product cropped by the frame (pitfall V84). Body snap places the label at the keyframe's proportion between the body's
+ends above and below it. Where the product's matte runs out of the picture, the end it found was the frame's border,
+which moves with the camera, not with the product. On a clear perfume bottle filling the frame (matte from the top to
+the bottom border on the keyframe's frame, from 10-16 px below the top on the others) every frame but the keyframe was
+moved 20-24 px down the bottle, and the label jumped on the keyframe's frame and back.
+
+- **`fit._matte_end`, `fit.FRAME_EDGE_PX` 1.5**: a matte end within 1.5 px of the frame's border is no body edge.
+  `_edge_along(..., "matte")` returns None there (that frame takes its neighbours' correction), and `body_edges`
+  answers "none" for that side.
+- **`_body_snap`**: with no body edge above or below the label on the reference frame (both "none", no turn), the
+  snap is skipped and the label stays on its tracks; the report says so under `body_snap.skipped`.
+- Renders change only where a matte touches the frame's border near the label. The video demo is identical (0 px).
+  The 8 fixtures not run here (the skill copy wasn't available): run `tools/check_all.sh` before merging.
+
 ## 0.21.0 (2026-11-20)
 
 Blend frames stay on their tracks (pitfall V82). A morph frame (a blend of two poses) borrowed its neighbours' shape

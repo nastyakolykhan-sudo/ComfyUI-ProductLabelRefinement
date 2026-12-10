@@ -572,7 +572,7 @@ def light_fill(job, scene_u8, roi, old, vis, ink_cover):
                                         near=ink_cover.get("near"))
     except ik.InkError as e:
         raise StageError(str(e)) from e
-    info["cover"] = ink_cover["cover"]
+    info["cover"] = info.pop("cover_used", None) if info.get("cover_used") is not None else ink_cover["cover"]
     info["near"] = ink_cover.get("near")          # a block of copy moved: where the garbled print was taken from
     # run.py's last audit finding: a packshot too small for the frame (QA Sheet appends it)
     info["copy_rows"] = (ink_cover["report"] or {}).get("copy_rows")     # copy_long (copyrows.check)
