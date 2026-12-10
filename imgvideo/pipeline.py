@@ -1165,6 +1165,11 @@ def _body_snap(J, C, fr, frames):
         Hk = placed(a)[0]
         auto = vf.body_edges(Hk, fr[a].astype(float).mean(-1), J.key(a, Hk).astype(float), vr, uc, bc["reach"])
         kinds = {k: auto[k] if v == "auto" else v for k, v in kinds.items()}
+    if all(v in (None, "none") for v in kinds.values()) and not bc.get("turn"):
+        # the matte runs out of the picture above and below the label (V84): no body end to place it by, and the
+        # frame's border moves with the camera; the label stays on its tracks
+        return {}, {"skipped": "no body edge above or below the label on the reference frame (the matte runs out of "
+                               "the picture): the label stays on its tracks", "edges": kinds}
     ref = measure(a, kinds["top"], kinds["bottom"])
     if ref is None:
         return {}, {"skipped": f"no body measure on the reference frame {a + J.s0} (body_snap.top / bottom, reach)",
