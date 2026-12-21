@@ -123,6 +123,8 @@ def _sub(cfg, pol):
         if f != 1 and isinstance(base.get(k), int) and not isinstance(base.get(k), bool):
             base[k] = int(round(base[k] * f))
     base["_px_scale"] = f
+    if cfg.get("_scene_wh") is not None:
+        base["_scene_wh"] = cfg["_scene_wh"]
     return base
 
 
@@ -329,6 +331,59 @@ def ref_ink(ref_u8, cov, inside, size, dark, cfg):
     bm = np.median(body[core], 0)
     return {"k": k.round(4).tolist(), "body": bm.round(4).tolist(), "lift": round(float(lift_of(k, bm)), 4),
             "px": int(core.sum())}
+
+
+TEXT_CORE = 0.93        # text only, dark print, by a wall: a letter's core, its coverage from this up (Shoal's cores
+                        # 0.96-1.0 by the wall, its shading there up to 0.88)
+TEXT_RIDGE = 0.3        # ... or a thin stroke's ridge: this much above both sides 2 px across
+TEXT_RIDGE_MIN = 0.5    # ... at this coverage or more
+TEXT_HAZE_W = 0.4       # ... the haze under them measured over this many letter heights
+TEXT_CORE_REACH = 1.5   # ... and each pixel kept whole this many px from a core, fading out over the next px
+TEXT_CAP_NEAR = 1.5     # ... within this many letter heights of a mark far longer than a letter (a wall)
+
+
+def text_cap(cov):
+    """Text only, dark print: the packshot's print to draw, by its glass's walls only on and next to its letters'
+    cores (pitfall 133). Its own glass shading by a wall reads as print at half strength beside and
+    joined to the letters there (Shoal: a grey band down the left of MOLAR, ODOUR, QUANTITY and the C of C10, drawn
+    into every shot as heavy first letters); a letter's anti-aliased edge sits within the blur, the shading runs on
+    past it (kept whole within TEXT_CORE_REACH px of a core, fading out over the next). Only within TEXT_CAP_NEAR letter heights of a mark far longer than a letter (the wall, as _letters_only
+    finds it): small type elsewhere never reaches a core's coverage, and capped it broke up (SILVERSIDE's L). For
+    drawing only: the lines are found and placed on the whole print (placed on the trimmed one, a column took the row
+    above). -> (cover, coverage cut)"""
+    lab, n = ndi.label(cov > STREAK_CORE)
+    if n < 3:
+        return cov, 0.0
+    sl = ndi.find_objects(lab)
+    hs = np.array([s_[0].stop - s_[0].start for s_ in sl], float)
+    ws = np.array([s_[1].stop - s_[1].start for s_ in sl], float)
+    lh = float(np.median(hs))
+    long_ = 1 + np.nonzero(np.maximum(hs, ws) > STREAK_LEN * lh)[0]
+    if not len(long_):
+        return cov, 0.0
+    near = ndi.binary_dilation(np.isin(lab, long_), iterations=int(max(2, round(TEXT_CAP_NEAR * lh))))
+    # a core: solid print, or a thin stroke's ridge (the packshot's small type never reaches TEXT_CORE: its L, U and
+    # 7 broke up), the coverage falling away by TEXT_RIDGE within 2 px on both sides across the stroke; the
+    # glass's shading is a flat band, joined to the letter on one side only
+    def ridge_(ax):
+        a = np.roll(cov, 2, axis=ax)
+        b = np.roll(cov, -2, axis=ax)
+        return cov - np.maximum(a, b)
+    core = (cov >= TEXT_CORE) | ((cov >= TEXT_RIDGE_MIN) & ((ridge_(0) >= TEXT_RIDGE) | (ridge_(1) >= TEXT_RIDGE)))
+    if not core.any():
+        return cov, 0.0
+    # each pixel kept whole within TEXT_CORE_REACH px of a core (the stroke and its anti-aliased edge: capped at a
+    # blur of the cores, a stroke one or two px wide lost half its ink and the first letters read soft), gone one px on
+    dist = ndi.distance_transform_edt(~core)
+    w = np.clip(1.0 - (dist - TEXT_CORE_REACH), 0.0, 1.0)
+    # ... and over the shading only the letters' own ink: the haze under them (a grey opening wider than a stroke)
+    # taken out. Shoal: M and O of MOLAR, O and D of ODOUR sit on a patch of it at 0.5; kept, it filled their
+    # counters and they drew heavier than the LAR and UR beside them
+    k_ = int(max(5, round(TEXT_HAZE_W * lh)))
+    bg = ndi.gaussian_filter(ndi.grey_opening(cov, size=(k_, k_)), 1.0)
+    own = np.clip((cov - bg) / np.maximum(1.0 - bg, 0.05), 0.0, 1.0)
+    cap = np.where(near, np.minimum(cov, own) * w, cov)
+    return cap, float((cov - cap).sum())
 
 
 def ref_cover(ref_u8, refmask, cfg):
@@ -818,6 +873,32 @@ def _reg_rank(A, rep):
     return (-1, -1.0) if A is None else (0 if rep.get("faded") else 1, float(rep.get("ncc_after", -1)))
 
 
+STREAK_CORE = 0.5      # text only: the cover's marks are told apart on its core (at 0.1 a glass outline and the
+STREAK_LEN = 8.0       # letters by it run together); a mark longer than this many letter heights is no letter
+
+
+def _letters_only(C):
+    """Text only: the warped cover without the marks far longer than a letter (pitfall 124). A clear glass bottle's
+    packshot carries its glass edges, shoulder and base as print of the same polarity; laid against the frame's own
+    glass edges they outweighed the letters, and the registration slid the print 20 px sideways and a line down to
+    put edge on edge (Shoal 191: 0.61 at the coarse step, 0.27 after). Marks: the cover's parts over STREAK_CORE;
+    letter height: their median height; the long ones go with 4 px round them. A letter touching such an edge goes
+    with it, from the registration only (what is drawn is the whole cover).
+    -> (cover with those marks zeroed, how many were left out)"""
+    lab, n = ndi.label(C > STREAK_CORE)
+    if n < 3:
+        return C, 0
+    sl = ndi.find_objects(lab)
+    hs = np.array([s[0].stop - s[0].start for s in sl], float)
+    ws = np.array([s[1].stop - s[1].start for s in sl], float)
+    lh = float(np.median(hs))
+    drop = 1 + np.nonzero(np.maximum(hs, ws) > STREAK_LEN * lh)[0]
+    if not len(drop):
+        return C, 0
+    gone = ndi.binary_dilation(np.isin(lab, drop), iterations=4)
+    return np.where(gone, 0.0, C), int(len(drop))
+
+
 def register(crop_u8, cover, in_band, cfg, offset, stroke=None, body=None, rows=None):
     """The true print snapped onto the frame's own (garbled) print: an affine correction in scene px laid over the
     fit (pitfall 97). The generator draws the layout roughly right on the body it drew, while a fit to the silhouette
@@ -836,6 +917,9 @@ def register(crop_u8, cover, in_band, cfg, offset, stroke=None, body=None, rows=
     Lf = im.lum(im.srgb_to_lin(im.to_float(crop_u8)))
     B = in_band > 0.5
     C = np.clip(cover, 0, 1)
+    streaks = None
+    if cfg.get("text"):
+        C, streaks = _letters_only(C)
     foot = C > 0.1
     if foot.sum() < 50 or not B.any():
         return None, None, {"kept": False, "why": "too little print to register"}
@@ -850,9 +934,19 @@ def register(crop_u8, cover, in_band, cfg, offset, stroke=None, body=None, rows=
         big = int(max(15, width // 8)) | 1
         so = _widest(_tophat(Lf, B, big, dark)[0] * zone, zone, big)[0]
     P = print_map(Lf, B, so, dark)[0] * zone
+    streaks_p = 0
+    if cfg.get("text"):
+        # the frame's print alike (pitfall 131): its own glass walls, shoulder and base read as print as dark as the
+        # letters, and the correlation weighed them against the letters (Shoal 106: 0.21, the outline's fit kept, its
+        # lower rows a row high)
+        P, streaks_p = _letters_only(P)
     fy, fx = np.nonzero(foot)
     c = np.array([fx.mean(), fy.mean()])
     rep = {"reach": reach, "closing" if dark else "opening": so}
+    if streaks:
+        rep["streaks_left_out"] = streaks
+    if cfg.get("text") and streaks_p:
+        rep["frame_streaks_left_out"] = streaks_p
 
     # 1. x and y scale and shift: the coverage's box as a template slid over the frame's print map (half resolution)
     Pb, Cb = ndi.gaussian_filter(P, 2.0)[::2, ::2], ndi.gaussian_filter(C, 2.0)[::2, ::2]
@@ -1084,10 +1178,18 @@ def garbled(crop_u8, M, cover, in_band, cfg, vis=None, in_box=None, ink_rgb=None
 def _garbled_mixed(crop_u8, M, in_band, cfg, vis, text):
     """Mixed print, text only: the generated dark letters removed and the dark lines' inks read, then the light ones
     on that result; one info for composite() (k per pixel: below 1 on the dark lines, above on the light)."""
-    fd, idk, rd = _garbled(crop_u8, M, text["cover_dark"], in_band, _sub(cfg, "dark"), vis, None, None, text["dark"])
+    try:
+        fd, idk, rd = _garbled(crop_u8, M, text["cover_dark"], in_band, _sub(cfg, "dark"), vis, None, None,
+                               text["dark"])
+    except InkError as e:
+        return _garbled_one(crop_u8, M, in_band, cfg, vis, text, "light", e)
     mid = np.clip(np.round(im.lin_to_srgb(np.clip(fd, 0, 1)) * 255), 0, 255).astype(np.uint8)
     mid[~M] = crop_u8[~M]
-    fl, il, rl = _garbled(mid, M, text["cover_light"], in_band, _sub(cfg, "light"), vis, None, None, text["light"])
+    try:
+        fl, il, rl = _garbled(mid, M, text["cover_light"], in_band, _sub(cfg, "light"), vis, None, None,
+                              text["light"])
+    except InkError as e:
+        return _garbled_one(crop_u8, M, in_band, cfg, vis, text, "dark", e, (fd, idk, rd))
     a_d, a_l = idk["alpha"], il["alpha"]
     kd = np.broadcast_to(np.asarray(idk["k"], float), fl.shape)
     kl = np.broadcast_to(np.asarray(il["k"], float), fl.shape)
@@ -1109,6 +1211,138 @@ def _garbled_mixed(crop_u8, M, in_band, cfg, vis, text):
     rep = {"mixed_fill": {"dark": rd, "light": rl}, "garbled_px": rd["garbled_px"] + rl["garbled_px"],
            "filled_px": rd["filled_px"] + rl["filled_px"], "ink_k": [rd["ink_k"], rl["ink_k"]]}
     return fl, info, rep
+
+
+def _garbled_one(crop_u8, M, in_band, cfg, vis, text, pol, err, done=None):
+    """Mixed print where the frame shows no garbled print of one polarity (pitfall 123): the packshot's "lines" of
+    that polarity aren't print the generator drew (a clear glass bottle's glints and edges, the gaps between its dark
+    letters, counted as light glyphs), so they're dropped and the other polarity's pass is the fill on its own (its
+    cover is the one composited and checked: info["cover_used"]). Both passes empty: the error stands.
+    done: that pass's result when it already ran. -> _garbled()'s (filled, info, report)"""
+    other = "dark" if pol == "light" else "light"
+    if done is None:
+        try:
+            done = _garbled(crop_u8, M, text["cover_" + pol], in_band, _sub(cfg, pol), vis, None, None, text[pol])
+        except InkError:
+            raise err
+    f, info, rep = done
+    info["passes"] = [(pol, dict(info))]          # a copy: a dict holding itself sends ComfyUI's output walk round forever
+    info["cover_used"] = text["cover_" + pol]
+    rep = {**rep, "mixed_fill": {pol: rep, other: {"skipped": str(err)}}}
+    return f, info, rep
+
+
+def _wall_band(wall, lh):
+    """A wall's runs down the label at its own width and course: where a letter's stem joins it the run widens there
+    (Shoal's old P, O and Q by the glass), and the letter's part stayed with the wall as a notch (pitfall 126). Per
+    wall, its smoother edge (the one off the text: a straight robust line in the rows fits it better) and its own
+    width (the 25th percentile of its rows', + 0.5 px) from there; the rows' columns past that go with the letters."""
+    lab, n = ndi.label(wall)
+    out = np.zeros_like(wall)
+    for j, sl in enumerate(ndi.find_objects(lab), 1):
+        if sl is None:
+            continue
+        sub = lab[sl] == j
+        rows = np.nonzero(sub.any(1))[0]
+        if len(rows) < max(6, 2 * lh):
+            out[sl] |= sub
+            continue
+        x0 = np.array([np.argmax(r) for r in sub[rows]], float)
+        x1 = np.array([len(r) - 1 - np.argmax(r[::-1]) for r in sub[rows]], float)
+        wid = float(np.percentile(x1 - x0 + 1, 25)) + 0.5
+
+        def fit(e):
+            keep = np.ones(len(rows), bool)
+            c = np.polyfit(rows, e, 1)
+            for _ in range(3):
+                r = np.abs(e - np.polyval(c, rows))
+                keep = r <= 1.5 * np.median(r) + 1.0
+                if keep.sum() < 4:
+                    break
+                c = np.polyfit(rows[keep], e[keep], 1)
+            return c, float(np.median(np.abs(e - np.polyval(c, rows))))
+        cl, ml = fit(x0)
+        cr, mr = fit(x1)
+        xs = np.arange(sub.shape[1])[None, :]
+        rr = np.arange(sub.shape[0])[:, None]
+        if ml <= mr:
+            e = np.polyval(cl, rr)
+            band = (xs >= e - 0.5) & (xs <= e + wid - 1)
+        else:
+            e = np.polyval(cr, rr)
+            band = (xs <= e + 0.5) & (xs >= e - wid + 1)
+        keep_ = sub & band
+        out[sl] |= keep_
+    return out
+
+
+def _fill_down_wall(filled, Fl, fillm, M, wall, lh, rep):
+    """The fill beside a wall kept on the glass, read down the wall (pitfall 126): the glass's shading by its wall
+    runs with the wall, wider than the wall's own line. Filled across (harmonic) it came out lighter than the shading
+    above and below the text, a pale strip with a hard edge by Shoal's left column, or with the wall's dark as its
+    border, each old first letter's ghost. Within a line height of the wall, each fill pixel is the frame's column
+    read linearly between its nearest kept pixels above and below (at most WALL_FILL_SPAN line heights apart),
+    blended into the harmonic fill with the distance from the wall.
+    Ends on two surfaces (pitfall 133): below the last line the kept pixel can be the bottle's dark base, and read
+    across, the column drew dark drips and streaks down from the first letters (Shoal 219, 191). Where one end is
+    WALL_JUMP_LO to WALL_JUMP_HI times the other's light, the column goes over to its end nearer the fill round it,
+    by a share smoothed along the row (decided column by column it left hard-edged blocks)."""
+    reach = int(max(2, round(lh)))
+    dist = ndi.distance_transform_edt(~wall)
+    zone = fillm & (dist <= reach)
+    if not zone.any():
+        return filled
+    out = filled.copy()
+    span = WALL_FILL_SPAN * lh
+    known = M & ~fillm
+    H_, W_ = zone.shape
+    lin = np.zeros_like(filled)
+    hold = np.zeros_like(filled)
+    jump = np.zeros((H_, W_))
+    done = np.zeros((H_, W_), bool)
+    for x in np.unique(np.nonzero(zone)[1]):
+        kr = np.nonzero(known[:, x])[0]
+        if len(kr) < 2:
+            continue
+        ys = np.nonzero(zone[:, x])[0]
+        i = np.searchsorted(kr, ys)
+        ok = (i > 0) & (i < len(kr))
+        ys, i = ys[ok], i[ok]
+        ya, yb = kr[i - 1], kr[i]
+        ok = (yb - ya) <= span
+        ys, ya, yb, i = ys[ok], ya[ok], yb[ok], i[ok]
+        if not len(ys):
+            continue
+        # each end the median of its WALL_FILL_ENDS nearest kept pixels: a rule across the label right above the
+        # text set it alone and drew a dark smear into the first letters
+        col = Fl[kr, x]
+        q = WALL_FILL_ENDS
+        va = np.array([np.median(col[max(0, j - q):j], 0) for j in i])
+        vb = np.array([np.median(col[j:j + q], 0) for j in i])
+        t = ((ys - ya) / np.maximum(yb - ya, 1))[:, None]
+        lin[ys, x] = (1 - t) * va + t * vb
+        la, lb = va.mean(1), vb.mean(1)
+        r = np.maximum(la, lb) / np.maximum(np.minimum(la, lb), 1e-4)
+        jump[ys, x] = np.clip((r - WALL_JUMP_LO) / (WALL_JUMP_HI - WALL_JUMP_LO), 0.0, 1.0)
+        here = filled[ys, x]
+        near_a = (np.abs(va - here).mean(1) <= np.abs(vb - here).mean(1))[:, None]
+        hold[ys, x] = np.where(near_a, va, vb)
+        done[ys, x] = True
+    if not done.any():
+        rep["fill_down_wall_px"] = 0
+        return filled
+    # the share smoothed along the row, within the filled run
+    k_ = np.ones((1, 2 * reach + 1))
+    den = ndi.convolve(done.astype(float), k_, mode="constant")
+    jump = np.where(done, ndi.convolve(jump, k_, mode="constant") / np.maximum(den, 1e-9), 0.0)
+    ys, xs = np.nonzero(done)
+    s_ = jump[ys, xs][:, None]
+    v = (1 - s_) * lin[ys, xs] + s_ * hold[ys, xs]
+    w = np.clip(1.0 - (dist[ys, xs] - 1.0) / reach, 0.0, 1.0)[:, None]
+    out[ys, xs] = w * v + (1 - w) * filled[ys, xs]
+    rep["fill_down_wall_px"] = int(len(ys))
+    rep["fill_down_wall_held_px"] = int((s_ > 0.5).sum())
+    return out
 
 
 def _garbled(crop_u8, M, cover, in_band, cfg, vis=None, in_box=None, ink_rgb=None, text=None, ref_ink=None,
@@ -1136,6 +1370,7 @@ def _garbled(crop_u8, M, cover, in_band, cfg, vis=None, in_box=None, ink_rgb=Non
         zone = work & ndi.binary_dilation(reach_of > 0.1, iterations=int(cfg["gen_near"])) & \
             ndi.binary_erosion(M, iterations=int(cfg["gen_inset"]))
     rep = {}
+    wall_kept = wall_near = wall_all = None
     glow_wide = 0
     so = cfg["frame_open"]
     if so == "auto":
@@ -1231,6 +1466,7 @@ def _garbled(crop_u8, M, cover, in_band, cfg, vis=None, in_box=None, ink_rgb=Non
         # generated i drawn as one tall stroke stayed under the new i's dot, which came out black, pitfall 113)
         under = np.unique(lab_all[(cover > 0.1) & text["text_zone"] & (lab_all > 0)])
         hit = np.union1d(hit, under[under > 0])
+        near_new = None
         if text.get("gen_kept") is not None and not cfg.get("label"):
             # a printed body (the gate's text on the body): only the generated marks by the new letters go, never a
             # mark the gate kept or a mark no new line replaces (its whole text isn't the packshot's lines: a glossy
@@ -1261,6 +1497,27 @@ def _garbled(crop_u8, M, cover, in_band, cfg, vis=None, in_box=None, ink_rgb=Non
                         hit = np.union1d(hit, np.unique(lab_all[line_px]))
         lab_g = np.where(np.isin(lab_all, hit[hit > 0]), lab_all, lab_g)
         tz = np.isin(lab_g, hit[hit > 0])
+        # a mark far taller than a line is no letter: garbled letters joined to the glass's own wall or shoulder
+        # (a clear bottle's: the wall went with the word touching it, pitfall 126). Only its part by the new letters
+        # goes ...
+        lh_ = float(text.get("line_h_px") or 8.0)
+        wall_kept = None
+        wall_near = None
+        hs_ = [(j, s_) for j, s_ in enumerate(ndi.find_objects(np.where(tz, lab_all, 0)), 1) if s_ is not None]
+        tall = [j for j, s_ in hs_ if s_[0].stop - s_[0].start > BIG_MARK * lh_]
+        if tall:
+            # (by them: the new letters' own reach, not past their lines' ends as for a printed body's marks above:
+            # that run met the glass's far wall and its dark between two glints was filled pale, pitfall 126)
+            near_ = ndi.binary_dilation(cover > 0.1, iterations=int(max(2, round(NEAR_NEW * lh_))))
+            big = np.isin(lab_all, tall)
+            # ... and never the wall itself: its straight run down the label stays (taken with the letters, it
+            # was filled with background as a pale patch beside them, pitfall 126)
+            wall_ = _wall_band(ndi.binary_opening(big, structure=np.ones((int(max(5, round(WALL_RUN_GEN * lh_))),
+                                                                                1), bool)), lh_)
+            tz = np.where(big, tz & near_ & ~wall_, tz)
+            wall_kept = wall_
+            wall_near = near_
+            rep["tall_marks_cut"] = len(tall)
         gen = tz
         import os
         if os.environ.get("PLR_TEXT_DEBUG"):
@@ -1357,13 +1614,47 @@ def _garbled(crop_u8, M, cover, in_band, cfg, vis=None, in_box=None, ink_rgb=Non
         fillm |= glow
         rep["glow_px"] = int(glow.sum())
     known = M & ~fillm
+    Fl_src = Fl
+    if wall_kept is not None and wall_kept.any():
+        # the wall kept is no part of the fill either: the fill's reach round the letters cut from it took it, and it
+        # was filled at the body's level, a pale strip down the glass by the left column (pitfall 126)
+        # (by the new letters it is filled, read down the wall from its own run above and below: the old letters'
+        # stems lay on it there, as dark as it)
+        off_ = wall_kept & ~wall_near if wall_near is not None else wall_kept
+        # (across its whole width on the rows the letters go from: reached 2 px in from either side, a band wider than
+        # 4 px kept its middle, each old first letter's stem as a dark bar: Shoal 219, where the "wall" was the left
+        # column's own M, O and Q stems run together)
+        wr_ = int(max(2, round(WALL_ROW_REACH * float(text.get("line_h_px") or 8.0))))
+        on_ = wall_kept & ~off_ & (ndi.binary_dilation(fillm, iterations=2) |
+                                   ndi.binary_dilation(fillm, structure=np.ones((1, 2 * wr_ + 1), bool)))
+        rep["wall_unfilled_px"] = int((fillm & off_).sum())
+        rep["wall_filled_down_px"] = int(on_.sum())
+        fillm = (fillm & ~off_) | on_
+        known = M & ~fillm
+        wall_all = wall_kept
+        wall_kept = off_
+        # the wall kept beside the letters cut from it borders their fill at the body's level, not its own: as is,
+        # its dark bled into the gap and each first letter's ghost stayed by the glass (Shoal's P, O and Q); left
+        # out, the fill lost the body's shading towards the glass and showed as a pale block (pitfall 126). The
+        # body's level there: the frame with the wall closed out across its width
+        w_ = ndi.binary_dilation(wall_kept, iterations=1) & ~fillm
+        wid = int(max(5, round(2 * float(text.get("line_h_px") or 8.0)))) | 1
+        shut = ndi.grey_closing if dark else ndi.grey_opening
+        Fl_src = Fl.copy()
+        for ch in range(Fl.shape[2]):
+            Fl_src[..., ch][w_] = shut(Fl[..., ch], size=(3, wid))[w_]
+        rep["wall_border_px"] = int(w_.sum())
     if occ is not None:
         # the fill stays a px off the occluder and never borrows its colour (a fish's bright body showed as blotches
         # along its edge)
         fillm &= ~ndi.binary_dilation(occ, iterations=1)
         known &= ~occ
     try:
-        filled = ipfill.harmonic_fill(Fl, fillm, known)[0]
+        filled = ipfill.harmonic_fill(Fl_src, fillm, known)[0]
+        if Fl_src is not Fl:
+            filled[~fillm] = Fl[~fillm]
+        if wall_all is not None and wall_all.any():
+            filled = _fill_down_wall(filled, Fl, fillm, M, wall_all, float(text.get("line_h_px") or 8.0), rep)
     except ipfill.FillError as e:
         raise InkError(f"matte ink ({pol}): garbled print with no body around it: {e}") from e
     # the frame's grain over the filled pixels (MAD of the high-pass on the body it kept)
@@ -1414,6 +1705,13 @@ def _garbled(crop_u8, M, cover, in_band, cfg, vis=None, in_box=None, ink_rgb=Non
             # a printed body: the letters in the generated letters' own colour (as a ratio over the body, letters on
             # a near-black base came out speckled and fringed, the ratio 300-950)
             info["ink_abs"] = KA
+            # ... never fainter than the line's own contrast over the body under it (its k on the fill, smoothed: the
+            # grain speckled it): where the body darkens towards the glass's edge the one colour met it and the
+            # letters faded out, and a median colour read paler than the generated letters (Shoal's SPECIMEN
+            # 01 / 05, pitfall 130)
+            rel = np.clip(ndi.gaussian_filter(filled, (2.0, 2.0, 0)) * info["k"], 0, 1)
+            info["ink_abs"] = np.minimum(KA, rel) if dark else np.maximum(KA, rel)
+            rep["ink_rel_px"] = int(((rel < KA).any(2) if dark else (rel > KA).any(2))[a > 0.3].sum())
         else:
             # the letters' contrast up to the packshot's print where the generated print reads fainter (pitfall 118)
             info["k"], rep["contrast"] = contrast_up(info["k"], k, filled[core], text.get("ref_ink") or ref_ink,
@@ -1945,9 +2243,21 @@ TEXT_HUE_FAIL = 25.0    # text_hue: a new line's letters this far (dE76, medians
 TEXT_KEPT_WARN = 0.6    # text_kept: a line the gate kept as legible under this score (textline.LEGIBLE 0.5) is worth a look
 LINE_WHOLE = 0.5        # text on a printed body: a generated line with this share of its letters gone goes whole
 NEAR_RUN = 2.0          # ... and within this many line heights past a new line's ends, along its run
+WALL_FILL_SPAN = 12.0   # ... the fill beside it read down the wall between kept pixels at most this many line heights apart
+WALL_JUMP_LO = 1.5     # ... and not read across two surfaces: from ends this many times apart in light ...
+WALL_JUMP_HI = 3.0     # ... to this many, the column held at its nearer end
+WALL_ROW_REACH = 1.0   # ... and filled across its whole width, this many line heights either side of the letters it cut
+WALL_FILL_ENDS = 7       # ... its ends each the median of this many kept pixels
+BIG_MARK = 3.0          # text only: a garbled mark taller than this many line heights goes only by the new letters
+LEFT_RULE_THIN = 0.7    # ... nor a level run at most this many line heights thick
+LEFT_RULE_RUN = 4.0     # ... and at least this many long (a glass edge)
+TEXT_LEFT_NEAR = 1.5    # ... nor a mark more than this many line heights from any new letter
+WALL_RUN_GEN = 3.0      # ... and not its runs straight down the label this many line heights long (the glass wall)
 NEAR_NEW = 0.6          # text on a printed body: generated marks within this many new-line heights of the new letters go
 TEXT_CHANGE_LEVELS = 2   # text_only: a pixel changed by more than this (8-bit) outside the letters and the fill moved
 TEXT_ONLY_PX = 20        # ... FAIL from this many such px (the composite's own linear-light round trip moves 0-1)
+TEXT_FIT_ROWS = 0.9      # text_fit on a printed body, unregistered: this share of the new letters' px on lines whose ...
+TEXT_FIT_ROWS_NCC = 0.9  # ... rows match their generated rows this well passes as checked line by line
 TEXT_LEFT_FAIL = 0.15    # text_left: generated letters left in the text area, as a share of the new letters' px
 TEXT_PLACED_MIN = 0.85  # text_missing: FAIL when less of the packshot's letters went on (cut at an edge, left out)
 TEXT_OFF_FAIL = 0.4      # text_lines: FAIL when this share of the new lines (by their px) sits off the generated text
@@ -2065,7 +2375,7 @@ def text_checks(crop_u8, out_u8, info, offset):
                                              if lvl == "FAIL" else "")})
     passes = info.get("passes") or [(info.get("polarity"), info)]
     new_px = max(int((a > 0.3).sum()), 1)
-    left_px, off_px, tot_px, off_lines = 0, 0, 0, []
+    left_px, off_px, tot_px, off_lines, glass_px = 0, 0, 0, [], 0
     for pol, inf in passes:
         tx = inf.get("text") or {}
         zone = inf.get("text_zone")
@@ -2078,6 +2388,41 @@ def text_checks(crop_u8, out_u8, info, offset):
             foot = ndi.binary_dilation(inf["alpha"] > 0.02, iterations=it(2))
             lk = zone & (Po > 0.35) & (Ps > 0.35) & ~changed & ~foot & ~ndi.binary_dilation(keep, iterations=it(1)) \
                 if keep is not None else zone & (Po > 0.35) & (Ps > 0.35) & ~changed & ~foot
+            if inf.get("ink_abs") is not None and lk.any():
+                # text on a printed body: only marks a letter's size count. A clear bottle's walls, shoulder and base
+                # read as dark as print and were the whole 42k px (Shoal: no letter among them, pitfall 131); the
+                # fill keeps them by the same measures (BIG_MARK tall, STREAK_LEN long)
+                lh_a = float(tx.get("line_h_px") or 8.0)
+                # (measured whole on the generated print across the product: what's left of a glass edge is cut
+                # into pieces by the text area's edges, the fill and the new letters)
+                lab_l, n_l = ndi.label((Ps > 0.35) & (inf["matte"] > 0.5))
+                drop = [j for j, sl_ in enumerate(ndi.find_objects(lab_l), 1) if sl_ is not None and
+                        (sl_[0].stop - sl_[0].start > BIG_MARK * lh_a or
+                         sl_[1].stop - sl_[1].start > STREAK_LEN * lh_a)]
+                if drop:
+                    glass = lk & np.isin(lab_l, drop)
+                    glass_px += int(glass.sum())
+                    lk = lk & ~glass
+                if lk.any():
+                    # ... nor marks off the text: thin level runs (the glass's shoulder or base edge, broken into
+                    # pieces by the fill and the letters: grouped along the row first) and marks more than
+                    # TEXT_LEFT_NEAR line heights from any new letter (the dark base's grain). Shoal 219:
+                    # the shoulder's edge over SHOAL and a blot in the base were the 18 % (pitfall 133)
+                    run_ = ndi.binary_closing(lk, structure=np.ones((1, int(max(3, round(lh_a)))), bool)) | lk
+                    lab_r, _ = ndi.label(run_)
+                    thin = [j for j, sl_ in enumerate(ndi.find_objects(lab_r), 1) if sl_ is not None and
+                            sl_[0].stop - sl_[0].start <= LEFT_RULE_THIN * lh_a and
+                            sl_[1].stop - sl_[1].start >= LEFT_RULE_RUN * lh_a]
+                    off_ = lk & np.isin(lab_r, thin) if thin else np.zeros_like(lk)
+                    nl_ = tx.get("new_line")
+                    if nl_ is not None and np.shape(nl_) == lk.shape and (nl_ > 0).any():
+                        # (by the new letters: the generated text map also holds slivers of the glass's edges)
+                        near_t = ndi.binary_dilation(nl_ > 0, iterations=int(max(2, round(TEXT_LEFT_NEAR * lh_a))))
+                        lab_k, _ = ndi.label(lk)
+                        far = np.setdiff1d(np.unique(lab_k[lk]), np.unique(lab_k[lk & near_t]))
+                        off_ |= np.isin(lab_k, far) & lk
+                    glass_px += int(off_.sum())
+                    lk = lk & ~off_
             left_px += int(lk.sum())
         place = tx.get("place") or {}
         nl = tx.get("new_line")
@@ -2151,13 +2496,40 @@ def text_checks(crop_u8, out_u8, info, offset):
                 "text": (f"{stack} px of new letters far darker than the generated ink (lines {stack_lines}): inked twice, "
                          "over generated print the fill didn't take" if stack else "the new letters' ink is even")})
     # text_fit: the letters' size and place checked against the generated print (the registration kept)
-    unreg = [(pol, (inf.get("text") or {}).get("register") or {}) for pol, inf in passes]
-    unreg = [(pol, r) for pol, r in unreg if r.get("run") and not r.get("kept")]
+    unreg = [(pol, (inf.get("text") or {}).get("register") or {}, inf) for pol, inf in passes]
+    unreg = [(pol, r, inf) for pol, r, inf in unreg if r.get("run") and not r.get("kept")]
+    by_rows = []
+    for pol, r, inf in unreg:
+        # text on a printed body: a registration the glass outweighs (a clear bottle's walls, shoulder and base read as
+        # print as dark as its letters: Shoal 0.24) is checked line by line instead, each line's rows on its generated
+        # row (textline's rows_ncc). Most of the new letters on rows matching at TEXT_FIT_ROWS_NCC: their place is
+        # checked (pitfall 131); lines off their rows still show in text_lines
+        tx = inf.get("text") or {}
+        nl = tx.get("new_line")
+        if inf.get("ink_abs") is None or nl is None:
+            continue
+        place = tx.get("place") or {}
+        tot = on = 0
+        for L in tx.get("lines_true", []):
+            px = int((nl == L["k"] + 1).sum())
+            tot += px
+            q = place.get(L["k"], {})
+            if q.get("on_text", True) and (q.get("rows_ncc") or -1.0) >= TEXT_FIT_ROWS_NCC:
+                on += px
+        if tot and on >= TEXT_FIT_ROWS * tot:
+            by_rows.append((pol, round(on / tot, 3)))
+    rows_ok = {pol for pol, _ in by_rows}
+    unreg = [(pol, r) for pol, r, _ in unreg if pol not in rows_ok]
     out.append({"check": "text_fit", "level": "FAIL" if unreg else "INFO",
                 "text": ("the " + ", ".join(pol for pol, _ in unreg) + " print didn't register onto the generated "
                          "print (" + "; ".join(str(r.get("why")) for _, r in unreg) + "): the letters' size and place "
                          "come from the label's outline alone, unchecked (distorted letters, lines off the label)")
-                if unreg else "the letters' size and place registered onto the generated print"})
+                if unreg else ("the letters' size and place registered onto the generated print" if not by_rows else
+                               "the print didn't register (the body's own edges outweigh its letters); its lines "
+                               "checked on their generated rows instead: " +
+                               ", ".join(f"{pol} {100 * v_:.0f} % of the new letters on rows matching at "
+                                         f"{TEXT_FIT_ROWS_NCC}+" for pol, v_ in by_rows)),
+                "by_rows": by_rows or None})
     # text_rim: new letters taken from the packshot label's own edge (its outline, a rounded corner's shading)
     rim_px = sum(float((inf.get("text") or {}).get("rim_px") or 0.0) for _, inf in passes)
     out.append({"check": "text_rim", "level": "FAIL" if rim_px >= TEXT_RIM_FAIL else "INFO", "px": round(rim_px, 1),
@@ -2166,9 +2538,12 @@ def text_checks(crop_u8, out_u8, info, offset):
                          if rim_px >= TEXT_RIM_FAIL else "")})
     v = left_px / float(new_px)
     out.append({"check": "text_left", "level": "FAIL" if v > TEXT_LEFT_FAIL else "INFO", "px": left_px,
-                "share": round(v, 3), "text": f"generated letters still showing in the text area: {left_px} px, "
-                                             f"{100 * v:.1f} % of the new letters' {new_px} px" +
-                                             (": garbled text left beside the new" if v > TEXT_LEFT_FAIL else "")})
+                "share": round(v, 3), "glass_px": glass_px,
+                "text": f"generated letters still showing in the text area: {left_px} px, "
+                        f"{100 * v:.1f} % of the new letters' {new_px} px" +
+                        (": garbled text left beside the new" if v > TEXT_LEFT_FAIL else "") +
+                        (f" ({glass_px} px not counted: the body's own edges and marks off the text)"
+                         if glass_px else "")})
     shares = [((inf.get("text") or {}).get("placed_share"), pol) for pol, inf in passes]
     for v_, pol in shares:
         if v_ is None:

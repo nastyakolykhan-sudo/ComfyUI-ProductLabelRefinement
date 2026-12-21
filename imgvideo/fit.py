@@ -604,6 +604,33 @@ def _edge_profile(p, ax, lum, reach):
     return s, np.gradient(g)
 
 
+FRAME_EDGE_PX = 1.5
+
+
+def _matte_end(p, ax, matte, reach, lo=None):
+    """Where the matte ends from p along ax, px (the first sample off it, searched from lo, up to reach), and whether
+    that end is the frame's border: the matte running out of the picture (a product cropped by the frame's top or
+    bottom) ends where the frame does, not where the body does, and that end moves with the camera, not the product
+    (V84). -> (px or None, at_border)"""
+    from scipy.ndimage import map_coordinates
+    s0 = 0.0 if lo is None else max(0.0, lo)
+    s = np.arange(s0, reach, 0.25)
+    if not len(s):
+        return None, False
+    on = map_coordinates(matte, [p[1] + s * ax[1], p[0] + s * ax[0]], order=1) >= 0.5
+    if lo is not None and not on[0]:
+        return None, False
+    off = np.nonzero(~on)[0]
+    if not len(off):
+        return None, False
+    e = float(s[off[0]])
+    q = np.asarray(p, float) + e * np.asarray(ax, float)
+    h, w = matte.shape[:2]
+    at_border = bool(q[0] <= FRAME_EDGE_PX or q[1] <= FRAME_EDGE_PX or q[0] >= w - 1 - FRAME_EDGE_PX
+                     or q[1] >= h - 1 - FRAME_EDGE_PX)
+    return e, at_border
+
+
 def _edge_along(p, ax, lum, matte, reach, kind, inside=0.0, lo=None):
     """px from p along ax to the body's edge: "matte" the matte's end (the first sample off it), "rise" / "fall" the
     strongest brightening / darkening of the frame's luminance (a white collar or cap seam / a dark one), "edge"
@@ -612,15 +639,8 @@ def _edge_along(p, ax, lum, matte, reach, kind, inside=0.0, lo=None):
     inside the label), or None (no matte end within reach, or the matte already ends before lo)"""
     from scipy.ndimage import gaussian_filter1d, map_coordinates
     if kind == "matte":
-        s0 = 0.0 if lo is None else max(0.0, lo)
-        s = np.arange(s0, reach, 0.25)
-        if not len(s):
-            return None
-        on = map_coordinates(matte, [p[1] + s * ax[1], p[0] + s * ax[0]], order=1) >= 0.5
-        if lo is not None and not on[0]:
-            return None
-        off = np.nonzero(~on)[0]
-        return float(s[off[0]]) if len(off) else None
+        end, at_border = _matte_end(p, ax, matte, reach, lo)
+        return None if at_border else end
     if kind in ("dark", "light"):
         s = np.arange(-inside if lo is None else lo, reach, 0.25)
         if not len(s):
@@ -640,14 +660,18 @@ def _edge_along(p, ax, lum, matte, reach, kind, inside=0.0, lo=None):
 def body_edges(H, lum, matte, v_range, uc, reach=(0.37, 0.42)):
     """Which edge bounds the body above and below the label (body_snap's "auto", decided on the reference frame):
     "matte" where the matte ends within reach (a crimp, a base), else "rise" or "fall", the stronger of the frame's
-    brightening and darkening there (a white collar, a dark cap). -> {"top": kind, "bottom": kind}"""
+    brightening and darkening there (a white collar, a dark cap), or "none" where the matte runs out of the picture
+    before it ends (the frame's border is no body edge, V84). -> {"top": kind, "bottom": kind}"""
     v0, v1 = v_range
     p = geo.apply_H(H, np.array([[uc, v0], [uc, v1]]))
     L = float(np.linalg.norm(p[1] - p[0]))
     ax = (p[1] - p[0]) / max(L, 1e-6)
     out = {}
     for side, q, d, r in (("top", p[0], -ax, reach[0] * L), ("bottom", p[1], ax, reach[1] * L)):
-        if _edge_along(q, d, lum, matte, r, "matte") is not None:
+        end, at_border = _matte_end(q, d, matte, r)
+        if at_border:                                    # the matte runs out of the picture: no body end on this side
+            out[side] = "none"                           # to place the label by (V84)
+        elif end is not None:
             out[side] = "matte"
         else:
             g = _edge_profile(q, d, lum, r)[1]

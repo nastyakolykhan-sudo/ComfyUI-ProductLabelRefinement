@@ -87,7 +87,7 @@ def draft_job(scene_u8, ref_u8, ref_a, quad=None, pairs=(), occluders=(), mask=N
     try:
         d = dr.draft(scene_u8, ref_u8, ref_a, quad=quad, pairs=pairs, occluders=occluders, mask=mask,
                      mask_skip=mask_skip, model=model, outline=outline, cylinder=cylinder, relight=relight,
-                     suggest=suggest, label=label, body_mask=body)
+                     suggest=suggest, label=label, body_mask=body, print_window=label_mask)
         if ink or bow:
             try:
                 dr.print_on_body(d, scene_u8, mask=mask, ink=ink, print_box=print_box, bow=bow, text=text)
@@ -198,6 +198,7 @@ def warp(job, H, refmask, scene_u8, ref_u8, roi):
         # print on the body (run.py's _run_on_body, step 1): the packshot's print as coverage, warped; dark print also
         # registered onto the frame's own print and sharpened to it (ink.prepare)
         cfg = ik.config(job["matte"])
+        cfg["_scene_wh"] = (int(scene_u8.shape[1]), int(scene_u8.shape[0]))   # the frame's edges (text_missing)
         bow = job["align"].get("bow") or {}
         try:
             info["ink"] = ik.prepare(ref_u8, refmask, cfg, H, roi, scene_u8[y0:y1, x0:x1], ss=job.get("supersample", 4),
@@ -572,7 +573,7 @@ def light_fill(job, scene_u8, roi, old, vis, ink_cover):
                                         near=ink_cover.get("near"))
     except ik.InkError as e:
         raise StageError(str(e)) from e
-    info["cover"] = ink_cover["cover"]
+    info["cover"] = info.pop("cover_used", None) if info.get("cover_used") is not None else ink_cover["cover"]
     info["near"] = ink_cover.get("near")          # a block of copy moved: where the garbled print was taken from
     # run.py's last audit finding: a packshot too small for the frame (QA Sheet appends it)
     info["copy_rows"] = (ink_cover["report"] or {}).get("copy_rows")     # copy_long (copyrows.check)

@@ -13,6 +13,7 @@ sides become the fit's lines, the side where it meets the bottle's silhouette a 
 axis and radius from the packshot's silhouette at the label's height, the drop shadow left out.
 """
 import numpy as np
+from scipy import ndimage as ndi
 
 from scipy.ndimage import binary_dilation, binary_opening, gaussian_filter1d, minimum_filter
 from scipy.ndimage import label as label_cc
@@ -144,6 +145,86 @@ def _fit_mask_alone(mask, rmask, P, model, skip, notes):
     return best
 
 
+PRINT_FIT_MIN = 0.5      # the print fit (a close-up: the product off the frame): its letters' match needed to place it
+PRINT_FIT_SCALES = (0.5, 6.0, 72)   # ... scales tried (packshot px -> scene px): from, to, how many (log spaced)
+PRINT_FIT_ENERGY = (0.2, 5.0)  # ... the packshot's print in view: between these shares of the frame's (its energy)
+PRINT_FIT_STREAK = 8.0   # ... marks longer than this many letter heights aren't letters (glass edges, shoulders)
+
+
+def _print_map(L, k, dark):
+    """Print against its surround: the closing (dark print) or opening (light) at size k less the image, or the
+    reverse."""
+    return np.clip(ndi.grey_closing(L, size=(k, k)) - L, 0, None) if dark else \
+        np.clip(L - ndi.grey_opening(L, size=(k, k)), 0, None)
+
+
+def _letters(Pm, th=0.1):
+    """The print map without its marks far longer than a letter. -> (map, median letter height)"""
+    lab, n = ndi.label(Pm > th)
+    if n < 3:
+        return Pm, None
+    sl = ndi.find_objects(lab)
+    hs = np.array([q[0].stop - q[0].start for q in sl], float)
+    ws = np.array([q[1].stop - q[1].start for q in sl], float)
+    lh = float(np.median(hs))
+    drop = 1 + np.nonzero(np.maximum(hs, ws) > PRINT_FIT_STREAK * lh)[0]
+    if len(drop):
+        Pm = np.where(ndi.binary_dilation(np.isin(lab, drop), iterations=3), 0.0, Pm)
+    return Pm, lh
+
+
+def _fit_print(scene_u8, ref_u8, ref_alpha, rmask, mask):
+    """A close-up's fit from its print (pitfall 132): where the product runs off the frame its outline can't place the
+    packshot (Shoal 122: only the shoulder in view, the label's sides and foot off the frame), but its letters can.
+    The packshot's print (inside its outline, letters only) slid over the frame's (inside the product's mask) at every
+    scale of PRINT_FIT_SCALES, as a normalised match against all of the frame's print there; both polarities. -> (3 x 3
+    similarity, reference px -> scene px, or None, note)"""
+    from scipy.signal import fftconvolve
+    Rl = im.lum(im.to_float(ref_u8))
+    Sl = im.lum(im.to_float(scene_u8))
+    win_r = ndi.binary_erosion(rmask, iterations=6)
+    win_s = ndi.binary_erosion(mask, iterations=3)
+    if win_s.sum() < 500 or win_r.sum() < 500:
+        return None, "the print fit: too little product in view"
+    best = None
+    for dark in (True, False):
+        Pr, lr = _letters(_print_map(Rl, 9, dark) * win_r)
+        if lr is None:
+            continue
+        Ps, ls = _letters(_print_map(Sl, 21, dark) * win_s)
+        if ls is None:
+            continue
+        Pr, Ps = ndi.gaussian_filter(Pr, 1.5), ndi.gaussian_filter(Ps, 2.0)
+        f = 2
+        # the window as wide as the blur carries the frame's print (else the match runs over 1)
+        Sd, Md = Ps[::f, ::f], ndi.binary_dilation(win_s, iterations=6)[::f, ::f].astype(float)
+        ES = float((Sd * Sd).sum())
+        if ES <= 0:
+            continue
+        for sc in np.exp(np.linspace(np.log(PRINT_FIT_SCALES[0]), np.log(PRINT_FIT_SCALES[1]), PRINT_FIT_SCALES[2])):
+            T = ndi.zoom(Pr, sc / f, order=1)
+            if T.size > 16 * Sd.size or min(T.shape) < 4:
+                continue
+            z = fftconvolve(Sd, T[::-1, ::-1], mode="full")
+            F = fftconvolve(Md, (T * T)[::-1, ::-1], mode="full")
+            nn = z / np.sqrt(np.maximum(ES * F, 1e-12))
+            # the packshot's print in view about as much as the frame's: a small template's few letters matched a
+            # corner of the frame's print as well as the whole of it
+            nn[(F < PRINT_FIT_ENERGY[0] * ES) | (F > PRINT_FIT_ENERGY[1] * ES)] = -1
+            k = np.unravel_index(int(nn.argmax()), nn.shape)
+            if best is None or nn[k] > best[0]:
+                # the template's top left in the scene, full size; T's pixel (0, 0) is the packshot's (0, 0) scaled
+                oy, ox = (k[0] - T.shape[0] + 1) * f, (k[1] - T.shape[1] + 1) * f
+                best = (float(nn[k]), float(sc), float(ox), float(oy), dark)
+    if best is None or best[0] < PRINT_FIT_MIN:
+        return None, (f"the print fit matched {best[0]:.2f} at best (needs {PRINT_FIT_MIN})" if best else
+                      "the print fit found no print")
+    ncc, sc, ox, oy, dark = best
+    H = np.array([[sc, 0.0, ox], [0.0, sc, oy], [0.0, 0.0, 1.0]])
+    return H, (f"placed by its print (a close-up, the product off the frame): {'dark' if dark else 'light'} letters "
+               f"matched {ncc:.2f} at {sc:.2f}x")
+
+
 def _mask_score(fit):
     """How well a mask fit sits on the contour: mean |residual| per outline sample, capped at 5 px (5 where none)."""
     r = np.abs(fit["residual"])
@@ -152,7 +233,7 @@ def _mask_score(fit):
 
 def draft(scene_u8, ref_u8, ref_alpha=None, quad=None, pairs=(), occluders=(), mask=None, mask_skip=None,
           model="homography", outline=None, cylinder=False, relight=True, suggest=False, about=ABOUT, label=None,
-          body_mask=None):
+          body_mask=None, print_window=None):
     """-> dict:
       job        the draft job without its file paths (scene, reference, output): scene_size, reference_size, roi,
                  reference_outline, align, old_silhouette, occluders, grade, finish, fill
@@ -169,8 +250,10 @@ def draft(scene_u8, ref_u8, ref_alpha=None, quad=None, pairs=(), occluders=(), m
     polygon in reference px whose outline points aren't fitted to the mask (a part the mask runs on into).
     outline: None (traced from a packshot on a plain background or its alpha), a polygon [(x, y), ...] or a box
     (x0, y0, x1, y1) in reference px. label: None (or "off"), "cylinder" or "flat": the label mode (label_draft);
-    body_mask: then the product's own mask (mask is the generated label's). Raises DraftError when the input can't
-    make a draft."""
+    body_mask: then the product's own mask (mask is the generated label's). print_window: where else the frame's print
+    may be (SAM 3's "label" on the scene), for the print fit when the product runs off the frame (pitfall 132; a
+    macro's mask held only the glass's corner, its print beside it). Raises DraftError when the input can't make a
+    draft."""
     if label not in (None, "off"):
         return label_draft(scene_u8, ref_u8, ref_alpha, quad=quad, outline=outline, kind=label, pairs=pairs,
                            occluders=occluders, mask=mask, model=model, about=about, body_mask=body_mask)
@@ -221,7 +304,20 @@ def draft(scene_u8, ref_u8, ref_alpha=None, quad=None, pairs=(), occluders=(), m
         if H0 is not None:
             fit = af.fit_to_mask(mask, P, H0, model=model, skip=skip)
         else:
-            fit = _fit_mask_alone(mask, rmask, P, model, skip, notes)
+            try:
+                fit = _fit_mask_alone(mask, rmask, P, model, skip, notes)
+            except DraftError as e:
+                # the product off the frame on two sides or more: its print may place it (pitfall 132)
+                sides = int(mask[:, 0].any()) + int(mask[:, -1].any()) + int(mask[0].any()) + int(mask[-1].any())
+                if sides < 2:
+                    raise
+                win = mask if print_window is None or np.shape(print_window) != mask.shape else \
+                    (mask | (np.asarray(print_window) > 0.5))
+                Hp, why = _fit_print(scene_u8, ref_u8, ref_alpha, rmask, win)
+                if Hp is None:
+                    raise DraftError(f"{e}; {why}") from None
+                notes.append(why)
+                fit = {"H": Hp, "notes": [why], "print_fit": True}
         H0 = fit["H"]
         mask_note = fit["notes"][-1]
 
