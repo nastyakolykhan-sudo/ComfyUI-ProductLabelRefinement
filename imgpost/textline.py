@@ -262,13 +262,99 @@ def group(ms, local=False, beside=False):
     return out
 
 
-def text_lines(P, sel, thresh=MARK_THRESH, min_px=MIN_MARK, sharp=False, local=False, beside=False):
-    """A print map's lines of text and its other marks. -> {"lab": marks' label image, "marks": [...], "lines": [...],
-    "text": bool mask of the letters, "other": bool mask of the marks that aren't (rules, edges, lone marks),
-    "line_map": int image, the line number + 1 of each letter's px (0 elsewhere)}"""
+RULE_RUN = 4.0         # ... and its runs across the label this many line heights long, ...
+RULE_THIN = 0.5        # ... no thicker than this share of a line's height, are rules
+WALL_RUN_GEN = 3.0     # placing: the generated print's runs down the label this many line heights long are walls
+COL_GAP = 1.0          # columns: a line splits at a gap over this many line heights ...
+COL_ALIGN = 0.4        # ... where its next part starts within this many line heights of where ...
+COL_LINES = 2          # ... this many other lines near it start (a column's edge: Shoal's 178.18 g/mol, Marine,
+COL_NEAR = 6.0         # ... salt, 50 ml at x 206), lines within this many line heights up or down the label
+
+
+def _split_columns(lines, ms):
+    """Lines that run across two columns cut at the column's edge (pitfall 129): "MOLAR MASS   178.18 g/mol" read as
+    one line gave the left column (MOLAR MASS, ODOUR, QUANTITY) the right one's shift along the row, 18 px into the
+    glass wall. A gap is a column's edge when COL_LINES other lines near start there; a word gap isn't (Shoal's
+    word gaps by a dot, 2.4-2.7 line heights, are wider than its column gap, 2.1). In place on the marks' "line";
+    -> the lines, renumbered"""
+    by_i = {m["i"]: m for m in ms}
+    out = []
+    for L in lines:
+        h = max(L["h"], 1.0)
+        starts = [Q["x0"] for Q in lines if Q is not L and abs(Q["cy"] - L["cy"]) <= COL_NEAR * h]
+        mem = sorted([by_i[i] for i in L["members"]], key=lambda m: m["x0"])
+        parts, cur, right = [], [], None
+        for m in mem:
+            if cur and right is not None and m["x0"] - right > COL_GAP * h and \
+                    sum(abs(x - m["x0"]) <= COL_ALIGN * h for x in starts) >= COL_LINES:
+                parts.append(cur)
+                cur = []
+            cur.append(m)
+            right = m["x1"] if right is None or not cur[:-1] else max(right, m["x1"])
+        parts.append(cur)
+        if len(parts) == 1:
+            out.append(L)
+            continue
+        for pm in parts:
+            Q = {"members": [m["i"] for m in pm]}
+            top, bot = _core(Q, by_i)
+            out.append(dict(Q, x0=int(min(m["x0"] for m in pm)), x1=int(max(m["x1"] for m in pm)),
+                            y0=int(min(m["y0"] for m in pm)), y1=int(max(m["y1"] for m in pm)), top=top, bot=bot,
+                            h=bot - top, cy=0.5 * (top + bot), n=len(pm), px=int(sum(m["px"] for m in pm)),
+                            columns_split=True))
+    out.sort(key=lambda L: (L["cy"], L["x0"]))
+    for k, L in enumerate(out):
+        L["k"] = k
+        for i in L["members"]:
+            by_i[i]["line"] = k
+    return out
+
+
+SPLIT_TALL = 6.0       # split_walls: a mark this many typical mark heights tall is a wall the letters by it joined
+WALL_CORE = 0.8        # ... told apart from them at this coverage (Shoal's words and wall join at 0.35, not at 0.8)
+WALL_WORD = 12.0       # ... a piece there this many typical heights long at most ...
+WALL_LETTER = 3.5      # ... and this many high (a wordmark's ascender: bluefin's b) is lettering, its core kept
+
+
+def _split_walls(P, sel, thresh, min_px):
+    """The print map without the glass walls its letters touch (pitfall 128): a clear bottle's packshot carries its
+    glass walls, shoulder and base as print as dark as its letters, and the words beside them (MOLAR MASS, ODOUR,
+    QUANTITY by the left wall and the base) joined the wall's mark and were never read as lines. Walls: the marks
+    SPLIT_TALL typical heights tall, or as wide and over two tall (a base's curve; a rule is thin). Letters: the
+    pieces a letter's size at WALL_CORE coverage, where they stand apart from the walls. A wall goes but for the
+    letters' cores. -> (print map, how many walls)"""
+    lab, ms = marks(P, sel, thresh, min_px)
+    if len(ms) < 3:
+        return P, 0
+    typ = float(np.median([m["h"] for m in ms]))
+    walls = [m["i"] for m in ms if m["h"] > SPLIT_TALL * typ or m["w"] > SPLIT_TALL * typ and m["h"] > 2 * typ]
+    if not walls:
+        return P, 0
+    hi, n = ndi.label((P > WALL_CORE) & sel, structure=np.ones((3, 3), bool))
+    small = np.zeros(n + 1, bool)
+    for j_, s_ in enumerate(ndi.find_objects(hi), 1):
+        if s_ is not None:
+            small[j_] = s_[0].stop - s_[0].start <= WALL_LETTER * typ and s_[1].stop - s_[1].start <= WALL_WORD * typ
+    letters = small[hi]          # cores only: a guard round them joined a glint's core to the Q beside it; the
+                                 # drawn letters get their soft rim back from the coverage (_comp_lines)
+    wall = np.isin(lab, walls) & ~letters
+    return np.where(wall, 0.0, P), len(walls)
+
+
+def text_lines(P, sel, thresh=MARK_THRESH, min_px=MIN_MARK, sharp=False, local=False, beside=False,
+               split_walls=False, columns=False):
+    """A print map's lines of text and its other marks. split_walls: the very tall marks' straight runs down the label
+    taken out first (_split_walls). -> {"lab": marks' label image, "marks": [...], "lines": [...], "text": bool mask
+    of the letters, "other": bool mask of the marks that aren't (rules, edges, lone marks), "line_map": int image,
+    the line number + 1 of each letter's px (0 elsewhere)}"""
+    walls = 0
+    if split_walls:
+        P, walls = _split_walls(P, sel, thresh, min_px)
     lab, ms = marks(P, sel, thresh, min_px)
     classify(lab, ms, sel, sharp)
     lines = group(ms, local, beside)
+    if columns:
+        lines = _split_columns(lines, ms)
     lut = np.zeros(lab.max() + 1, np.int32)
     rule = np.zeros(lab.max() + 1, bool)
     edge = np.zeros(lab.max() + 1, bool)
@@ -288,7 +374,7 @@ def text_lines(P, sel, thresh=MARK_THRESH, min_px=MIN_MARK, sharp=False, local=F
     near_rim = ndi.distance_transform_edt(sel) <= max(4.0, 0.6 * typ)
     other = rule[lab] | (edge[lab] & near_rim)
     return {"lab": lab, "marks": ms, "lines": lines, "text": line_map > 0, "other": other, "lone": lone[lab],
-            "edge": edge[lab], "line_map": line_map}
+            "edge": edge[lab], "line_map": line_map, "walls_split": walls}
 
 
 def summary(tl):
@@ -514,14 +600,33 @@ def match(lr, lg):
 BLOCK_GAP = 1.5        # a line starts a new block below a gap of more than this many line heights
 
 
+BLOCK_GAP_ALIGNED = 3.0   # ... or of up to this many below one starting where it starts
+BLOCK_TALL = 4.0       # a "line" this many times the lines' median height is no line of type (a glass bottle's
+                       # outline, 510 px against 15): it stands alone, never joining blocks
+
+
 def _blocks(lr):
     """True lines in blocks: lines whose runs along the row overlap, each within BLOCK_GAP line heights of the block's
-    last line above it (a label's top lines, its wordmark and its lower lines are three blocks). -> [[k, ...], ...]"""
+    last line above it (a label's top lines, its wordmark and its lower lines are three blocks). A line BLOCK_TALL
+    times the median height is a block of its own (pitfall 127: a clear bottle's outline joined its top lines and
+    its small print into one block, which took one shift along the row and one line pitch). -> [[k, ...], ...]"""
     blocks = []
+    med = float(np.median([L["h"] for L in lr])) if len(lr) else 0.0
     for L in sorted(lr, key=lambda L: L["cy"]):
+        if med > 0 and L["h"] > BLOCK_TALL * med:
+            blocks.append([L["k"]])
+            continue
         for b in blocks:
             last = lr[b[-1]]
-            if _span_overlap(L, last) >= 0.3 and L["top"] - last["bot"] <= BLOCK_GAP * max(L["h"], last["h"]):
+            if med > 0 and last["h"] > BLOCK_TALL * med:
+                continue
+            hh = max(L["h"], last["h"])
+            gap = L["top"] - last["bot"]
+            # ... or further down, starting where it starts (a column with a blank row: Shoal's QUANTITY under
+            # ODOUR, which on its own took a shift 13 px off, pitfall 129)
+            if _span_overlap(L, last) >= 0.3 and (gap <= BLOCK_GAP * hh or
+                                                  gap <= BLOCK_GAP_ALIGNED * hh and
+                                                  abs(L["x0"] - last["x0"]) <= COL_ALIGN * hh):
                 b.append(L["k"])
                 break
         else:
@@ -966,7 +1071,8 @@ def place_print_level(cov_r, band, Hm, roi, crop_u8, in_band, cfg, kw, stroke=No
     from . import ink
     dark = cfg["polarity"] == "dark"
     pb = printed_body(cfg)
-    tl_r = text_lines(cov_r, band, sharp=True, local=local, beside=pb)
+    tl_r = text_lines(cov_r, band, sharp=True, local=local, beside=pb, split_walls=bool(cfg.get("text")),
+                      columns=bool(cfg.get("text")))
     comp = _comp_lines(cov_r, tl_r)
     Lf = im.lum(im.srgb_to_lin(im.to_float(crop_u8)))
     B = in_band > 0.5
@@ -999,7 +1105,27 @@ def place_print_level(cov_r, band, Hm, roi, crop_u8, in_band, cfg, kw, stroke=No
     sig = float(np.sqrt(max((sig_f * s_ps) ** 2 - (sig_r if np.isfinite(sig_r) else 0.0) ** 2, 0.0))) \
         if np.isfinite(sig_f) else 0.0
     R_b = ndi.gaussian_filter(cov_r * (comp > 0), sig) if sig > 0.3 else cov_r * (comp > 0)
-    A, prep = place_blocks(lr, R_b, P_b)
+    G_b = P_b
+    if cfg.get("text") and lr:
+        # the generated print without its walls for placing the lines (pitfall 129): a clear bottle's wall line by
+        # the left column pulled its letters' upright strokes onto it, 20 px into the glass
+        run = int(max(5, round(WALL_RUN_GEN * float(np.median([L["h"] for L in lr])))))
+        runs = ndi.binary_opening(P_b > GEN_THRESH, structure=np.ones((run, 1), bool))
+        if runs.any():
+            G_b = np.where(runs, 0.0, P_b)       # not widened: a first letter's stem by the wall stays
+        # ... and without its rules (pitfall 131): a thin run across the label RULE_RUN line heights long, under
+        # RULE_THIN of a line's height thick, read as a row of print, and a column's first line sat on it a row high
+        # (Shoal 106: MOLAR MASS on the rule over it, every line under it a row up)
+        hm = float(np.median([L["h"] for L in lr]))
+        hrun = ndi.binary_opening(P_b > GEN_THRESH, structure=np.ones((1, int(max(9, round(RULE_RUN * hm)))), bool))
+        if hrun.any():
+            lab_r, n_r = ndi.label(hrun)
+            thin = [j for j, sl_ in enumerate(ndi.find_objects(lab_r), 1)
+                    if sl_ is not None and sl_[0].stop - sl_[0].start <= RULE_THIN * hm]
+            if thin:
+                rule = ndi.binary_dilation(np.isin(lab_r, thin), iterations=1)
+                G_b = np.where(rule, 0.0, G_b)
+    A, prep = place_blocks(lr, R_b, G_b)
     bends = row_courses(lr, R_b, P_b, A, prep)
     pairs = {}
     import os
@@ -1025,9 +1151,11 @@ def place_print_level(cov_r, band, Hm, roi, crop_u8, in_band, cfg, kw, stroke=No
     kept_wb = np.zeros(cov.shape, bool)
     kept_gfx = np.zeros(cov.shape, bool)
     gen_lab = ndi.label(P_s > GEN_THRESH, structure=np.ones((3, 3), bool))[0] if gate else None
+    # drawn from the print less the packshot's own shading joined to its letters (found and placed on the whole one)
+    cov_d, cut_ = ink.text_cap(cov_r) if dark and cfg.get("text") else (cov_r, 0.0)
     for L in lr:
         k = L["k"]
-        ck = cov_r * (comp == k + 1)
+        ck = cov_d * (comp == k + 1)
         ys, xs = np.nonzero(ck > 0)
         if not len(ys):
             continue
@@ -1073,9 +1201,19 @@ def place_print_level(cov_r, band, Hm, roi, crop_u8, in_band, cfg, kw, stroke=No
                     m1 = tl_r["marks"][[q["i"] for q in tl_r["marks"]].index(sg["members"][0])]
                     is_type = is_type and m1["w"] >= WORD_ASPECT * m1["h"]
                 why = None if is_type else "not type"
-                if why is None and lg_ is not None and lg_[0] >= LEGIBLE:
+                # a small line is always redrawn: at that size a garbled line reads as well as a legible one
+                # (Shoal: PAPFRM 0.59, SILVBRSIDE 0.73 against a correct "watery" 0.68, pitfall 125)
+                if why is None and lg_ is not None and lg_[0] >= LEGIBLE and sg["h"] > TYPE_SMALL_PX:
                     why = "legible"
                 dec.append((sg, cs, lg_, why, feats))
+            if L["h"] <= TYPE_SMALL_PX and len(dec) > 1:
+                # a small line mostly of type: its short parts are type too ("BY", "01", a formula's C: on their
+                # own too few marks to tell; their old letters went and nothing came back, pitfall 125)
+                run_t = sum(d[0]["x1"] - d[0]["x0"] for d in dec if d[3] != "not type")
+                run_a = sum(d[0]["x1"] - d[0]["x0"] for d in dec)
+                if run_t >= 0.5 * run_a:
+                    dec = [(sg, cs, lg_, None if why == "not type" and feats["stroke_w"] < TYPE_SMALL_STROKE and
+                            feats["h_rel_med"] >= TYPE_CORE else why, feats) for sg, cs, lg_, why, feats in dec]
             if any(d[3] for d in dec):
                 c = np.zeros_like(c)
                 for sg, cs, lg_, why, feats in dec:
@@ -1084,7 +1222,8 @@ def place_print_level(cov_r, band, Hm, roi, crop_u8, in_band, cfg, kw, stroke=No
                         continue
                     gated.setdefault(k, []).append(
                         {"why": why, "legible": lg_[0] if lg_ else None, "x": [sg["x0"], sg["x1"]],
-                         **{q: feats[q] for q in ("stroke_w", "h_rel_med", "fill_w")}})
+                         **{q: feats[q] for q in ("stroke_w", "h_rel_med", "fill_w", "n", "len_h", "holes", "h_rel_max")},
+                         "h_px": round(float(sg["h"]), 1)})
                     dy_, dx_ = (lg_[2] if lg_ else (0, 0))
                     fp = ndi.shift((cs > 0.2).astype(np.uint8), (dy_, dx_), order=0) > 0
                     reach = fp
@@ -1117,8 +1256,20 @@ def place_print_level(cov_r, band, Hm, roi, crop_u8, in_band, cfg, kw, stroke=No
     rim_px = float((cov_r * np.isin(comp, placed_k) * rim_r).sum())
     # how much of the packshot's letters went on: the new cover's px against the true letters' px at each line's
     # scale (packshot px per scene px squared), lines cut off at the band's or the work box's edge falling short
-    expect = sum(float((cov_r * (comp == L["k"] + 1)).sum()) * (A[L["k"]][0, 0] / s_ps) ** 2 for L in lr
-                 if L["k"] not in gated)
+    # ... in view only (pitfall 132): a close-up's lines placed past the frame's own edge aren't missing, they're off
+    # the frame (Shoal 122: the label's top two rows in view, 18 % of its letters)
+    vis = np.ones(band.shape, bool)
+    wh = cfg.get("_scene_wh")
+    if wh is not None:
+        from .geometry import apply_H
+        ys_, xs_ = np.nonzero(band)
+        q_ = apply_H(Hm, np.c_[xs_, ys_].astype(float))
+        vis[ys_, xs_] = (q_[:, 0] >= 0) & (q_[:, 0] <= wh[0] - 1) & (q_[:, 1] >= 0) & (q_[:, 1] <= wh[1] - 1)
+    # a short line dropped on the generated marks (on_rules) where its rows match the generated text's is the
+    # label's own wordmark, kept as generated like a gated line, not missing (Shoal 106, 122: SHOAL, 0.81-0.86)
+    kept_wm = [k for k in dropped if float((prep.get(k) or {}).get("rows_ncc") or -1.0) >= ON_TEXT]
+    expect = sum(float((cov_d * (comp == L["k"] + 1) * vis).sum()) * (A[L["k"]][0, 0] / s_ps) ** 2 for L in lr
+                 if L["k"] not in gated and L["k"] not in kept_wm)
     placed = float(cov.sum()) / max(expect, 1e-6)
     # where text is: each block of true lines' box, a line height to spare along the row (garbled lines run longer)
     # and most of a pitch above and below, inside the band clear of its edge (a label's own border, its shaded edge)
@@ -1220,7 +1371,7 @@ def place_print_level(cov_r, band, Hm, roi, crop_u8, in_band, cfg, kw, stroke=No
            "blur": {"frame_px": round(float(sig_f), 3), "packshot_px": round(float(sig_r), 3),
                     "packshot_per_scene_px": round(s_ps, 3), "rows_blur_px": round(sig, 3)},
            "off_text": [k for k in range(len(lr)) if not prep.get(k, {}).get("on_text")],
-           "on_rules_dropped": dropped, "straight": straight, "legible": leg, "gated": gated,
+           "on_rules_dropped": dropped, "kept_wordmark": kept_wm, "shading_cut": round(cut_, 1), "straight": straight, "legible": leg, "gated": gated,
            "lines": [dict(k=L["k"], rows=[round(L["top"], 1), round(L["bot"], 1)], x=[L["x0"], L["x1"]],
                           **prep.get(L["k"], {})) for L in lr],
            "lines_generated": [dict(k=g["k"], rows=[round(g["top"], 1), round(g["bot"], 1)], x=[g["x0"], g["x1"]])
@@ -1235,6 +1386,11 @@ LEGIBLE = 0.5          # a true line the generated print already draws (its lett
 TYPE_STROKE = 0.35     # a true "line" whose marks' stroke (twice the widest inscribed radius, px-weighted) is this
                        # share of its core height or more is graphics (glints 0.44, rays 0.41, icons 0.52), not type
                        # (garbled lines 0.18-0.30)
+TYPE_SMALL_PX = 16.0   # a line this short (px, scene) or less measures thick: a 1-2 px blur and the pixel grid add a
+TYPE_SMALL_STROKE = 0.55  # good share to its stroke (Shoal's 8-15 px small print 0.36-0.52). There its stroke may
+                       # reach TYPE_SMALL_STROKE when its marks are letters by their counters: TYPE_MARKS or more of
+                       # them (or one word's merged letters), with a hole among them (glass glints in a row: no
+                       # holes, or thicker)
 TYPE_CORE = 0.5        # ... or whose marks' median height is under this share of its core (its core is a few big
                        # marks: rays, icons among their specks 0.17-0.2; type 0.93-1.18)
 TYPE_MARKS = 3         # ... or holds fewer marks than this (a glossy body's specks paired into "lines": 2-3 specks) ...
@@ -1288,9 +1444,12 @@ def segments(L, tl_r):
 
 
 def type_like(L, tl_r):
-    """Whether a true line is a line of type (its marks letter-shaped, its core their height), from line_feats()."""
+    """Whether a true line is a line of type (its marks letter-shaped, its core their height), from line_feats().
+    A small line's stroke is let up to TYPE_SMALL_STROKE when its marks show counters (pitfall 125)."""
     f = line_feats(L, tl_r)
-    return (f["stroke_w"] < TYPE_STROKE and f["h_rel_med"] >= TYPE_CORE and f["fill_w"] >= TYPE_FILL and
+    small = (float(L.get("h") or 0.0) <= TYPE_SMALL_PX and f["holes"] >= 1 and f["stroke_w"] < TYPE_SMALL_STROKE
+             and (f["n"] >= TYPE_MARKS or f["n"] == 1 and f["len_h"] >= WORD_ASPECT))
+    return ((f["stroke_w"] < TYPE_STROKE or small) and f["h_rel_med"] >= TYPE_CORE and f["fill_w"] >= TYPE_FILL and
             (f["n"] >= TYPE_MARKS and f["len_h"] >= TYPE_LEN or f["n"] == 1)), f
 
 
@@ -1379,6 +1538,8 @@ def legibility(c, P_s, sl, h):
 
 SLIDE = 0.75           # a line slides at most this many of its block's line pitches down or up the label
 SMOOTH = 0.35          # the cost of two neighbouring lines sliding apart, per line height (against a row match of 1)
+BLOCK_SHIFT = 1.5      # ... and a block of lines shifts at most this many pitches as a whole, on top
+BLOCK_SHIFT_COST = 0.1  # ... at this share of a line's row match per line, per pitch shifted
 STEP = 0.5             # px (reference) between the slides tried
 ON_TEXT = 0.5          # a placed line whose rows correlate this well with the generated print's sits on its text
 BLOCK_SCALES = (0.94, 0.97, 1.0, 1.03, 1.06)   # a block's size tried round the fit's
@@ -1434,24 +1595,29 @@ def _line_scores(L, R, G, s, dx, slides, pad=0.6):
     return out
 
 
-def _block_dx(lines, R, G, s, reach):
-    """One shift along the row for a block: the true block's column profile (scaled by s about its lines' common
-    start) against the generated print's over the same rows. -> (dx, ncc)"""
+def _block_dx(lines, R, G, s, reach, lim=(-np.inf, np.inf)):
+    """One shift along the row for a block: each line's column profile (scaled by s about the lines' common start)
+    against the generated print's over its own rows, the shift their correlations agree on best (their mean): summed
+    into one profile, the block's longest word outweighed the others and set the shift 10 px off them (pitfall 129).
+    Read no further than lim (the next columns' edges on these rows: the right column's edge pulled a left column).
+    -> (dx, mean ncc)"""
     x0 = min(L["x0"] for L in lines)
     x1 = max(L["x1"] for L in lines)
-    y0 = min(L["top"] for L in lines)
-    y1 = max(L["bot"] for L in lines)
-    c0, cp = _cols_of(R, x0 - reach, x1 + reach, y0, y1)
-    q0, qp = _cols_of(G, x0 - 2 * reach, x1 + 2 * reach, y0, y1)
-    xr = c0 + np.arange(len(cp), dtype=float)
-    xg = q0 + np.arange(len(qp), dtype=float)
-    best = (-2.0, 0.0)
-    for dx in np.arange(-reach, reach + 0.01, STEP):
-        t = np.interp((xg - x0 - dx) / s + x0, xr, cp, left=0.0, right=0.0)
-        c = _ncc1(t, qp)
-        if c > best[0]:
-            best = (c, float(dx))
-    return best[1], best[0]
+    dxs = np.arange(-reach, reach + 0.01, STEP)
+    curves = []
+    for L in lines:
+        c0, cp = _cols_of(R, max(x0 - reach, lim[0]), min(x1 + reach, lim[1]), L["top"], L["bot"])
+        q0, qp = _cols_of(G, max(x0 - 2 * reach, lim[0]), min(x1 + 2 * reach, lim[1]), L["top"], L["bot"])
+        if cp.sum() <= 0 or qp.sum() <= 0:
+            continue
+        xr = c0 + np.arange(len(cp), dtype=float)
+        xg = q0 + np.arange(len(qp), dtype=float)
+        curves.append([_ncc1(np.interp((xg - x0 - dx) / s + x0, xr, cp, left=0.0, right=0.0), qp) for dx in dxs])
+    if not curves:
+        return 0.0, -1.0
+    m = np.mean(curves, 0)
+    b = int(np.argmax(m))
+    return float(dxs[b]), float(m[b])
 
 
 def _viterbi(lines, scores, slides, gaps):
@@ -1650,7 +1816,10 @@ def place_blocks(lr, R, G):
         lines = sorted([lr[k] for k in blk], key=lambda L: L["cy"])
         hs = np.array([L["h"] for L in lines])
         cys = np.array([L["cy"] for L in lines])
-        pitch = float(np.median(np.diff(cys))) if len(lines) > 1 else 1.5 * float(hs.max())
+        # the pitch from the gaps between rows (two parts of one row, 0.5 px apart, halved it: pitfall 127)
+        dcy = np.diff(cys)
+        dcy = dcy[dcy > 0.5 * float(np.median(hs))]
+        pitch = float(np.median(dcy)) if len(dcy) else 1.5 * float(hs.max())
         pitch = max(pitch, float(np.median(hs)))
         D = SLIDE * pitch
         slides = np.arange(-D, D + 1e-6, STEP)
@@ -1669,16 +1838,39 @@ def place_blocks(lr, R, G):
         Gl = {L["k"]: (c, _turned(G, c, turns[L["k"]], box)) for L in lines}
         Gb = _turned(G, c, th_b, box)
 
+        # the next columns on these rows (type lines of other blocks beside this one)
+        ks_ = set(blk)
+        med_h = float(np.median(hs))
+        beside_ = [Q for Q in lr if Q["k"] not in ks_ and Q["bot"] > y0b and Q["top"] < y1b
+                   and Q["h"] <= BLOCK_TALL * med_h]
+        lim = (max([Q["x1"] + 0.5 * med_h for Q in beside_ if Q["x1"] <= x0b] or [-np.inf]),
+               min([Q["x0"] - 0.5 * med_h for Q in beside_ if Q["x0"] >= x1b] or [np.inf]))
+
+        # the block as a whole may shift further than a line slides (pitfall 131): a fit off by a row put every line
+        # of a column on the row above, each matching it (rows of small type look alike), the first on the rule
+        nb = int(round(BLOCK_SHIFT * pitch / STEP)) if len(lines) > 1 else 0
+        wide = np.arange(-D - nb * STEP, D + nb * STEP + 1e-6, STEP)
+        m_ = len(slides)
+
         def trial(s_):
-            dx, cx = _block_dx(lines, R, Gb, s_, reach)
-            sc = np.array([_line_scores(L, R, Gl[L["k"]][1], s_, dx, slides) for L in lines])
-            idx, tot = _viterbi(lines, sc, slides, gaps)
+            dx, cx = _block_dx(lines, R, Gb, s_, reach, lim)
+            sc_w = np.array([_line_scores(L, R, Gl[L["k"]][1], s_, dx, wide) for L in lines])
+            best_ = None
+            for j in range(0, 2 * nb + 1):
+                b_ = (j - nb) * STEP
+                sc = sc_w[:, j:j + m_]
+                idx, tot = _viterbi(lines, sc, slides + b_, gaps)
+                # off the fit's place by the rows' say only: a row's whole match per line, to go a row away
+                tot -= BLOCK_SHIFT_COST * len(lines) * abs(b_) / pitch
+                if best_ is None or tot > best_[0]:
+                    best_ = (tot, idx + j, sc_w)
+            tot, idx, sc = best_
             # a size off the fit's needs the rows to say so
             tot -= 0.5 * len(lines) * abs(np.log(s_)) / 0.06
             return (tot, s_, dx, cx, idx, sc)
         tot, s_, dx, cx, idx, sc = max((trial(s_) for s_ in BLOCK_SCALES), key=lambda b: b[0])
         for i, L in enumerate(lines):
-            dy = float(slides[idx[i]])
+            dy = float(wide[idx[i]])
             on = float(sc[i, idx[i]])
             M = np.eye(3)
             M[0, 0] = M[1, 1] = s_

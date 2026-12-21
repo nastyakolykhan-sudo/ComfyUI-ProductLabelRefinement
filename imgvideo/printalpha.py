@@ -48,6 +48,23 @@ DEFAULTS = {
     "lock_print": 0.05,     # the ring's share of print (a 15 px top-hat at `thresh`, either polarity) at least this:
                             # a line on a plain body has nothing to lock to (a coloured pump's ring held 0.007 and
                             # read the body under the sliding print; the spray's rings 0.13-0.98)
+    "edit_dark": False,     # (ink "edit", V87) dark print: the blend covers only the letters (the keyframe's and this
+                            # frame's own, each a 15 px top-hat, near the ink) grown `grow`, not the whole ink grown, and
+                            # each letter channel is at most this frame's carried body x the keyframe's letter/body
+                            # ratio. V76 blended the keyframe's glass round every word (pale rounded boxes on Shoal
+                            # 96-101, its highlights elsewhere) and its additive light lifted red on letters whose red
+                            # the keyframe had clipped at 0 (SILVERSIDE, PARFUM magenta). Set by the printed route
+    "edit_dark_px": 15,     # px: the top-hat finding letters (wider than a stroke)
+    "edit_dark_thresh": 6.0,  # levels: the keyframe's letters below their closing (luminance)
+    "edit_dark_rel": 0.06,  # this frame's own print: below its closing by this share (and 3 levels): dark frames' print
+                            # is faint in levels
+    "edit_dark_floor": 8.0,  # levels: the ratio's denominator at least this (a clipped channel's noise)
+    "edit_dark_chroma": 0.8,  # (V89) a mark's depth in its brightest channel at least this share of its luminance depth:
+                            # print is dark in every channel (1.35-1.6), the glass wall's blue shadow band only in red
+                            # and green (0.3-0.56), and blending the keyframe's band left a blue crescent by the "C"
+    "edit_dark_min_px": 8,  # (V89) marks under this many px are dropped (the band's leftover specks; a "·" is 10+)
+    "edit_dark_tall": 2.0,  # (V91) a mark taller than this many times its width that lies mostly (edit_dark_share)
+    "edit_dark_share": 0.6,  # outside the keyframe's edit grown 3 px is the glass's wall, not print (Shoal 96-110)
     "carry": True,          # the target: the print carried onto the source's body (false: the render's pixels)
     "grow": 3,              # px the print is dilated by
     "sigma": 1.5,           # px the alpha is smoothed by
@@ -424,15 +441,76 @@ def carry_keyframe(kf_u8, ref, ch, H, Hf, sigma=3.0, src=None, ink=None, inside=
     r = ref[y0:y1, x0:x1].astype(np.float32)
     den = np.maximum(gaussian_filter(m.astype(np.float32), sigma), 1e-3)
     light = np.stack([gaussian_filter(np.where(m, r[..., c] - kw[..., c], 0.0), sigma) / den for c in range(3)], -1)
+    o = np.clip(kw + light, 0, 255)
+    if (c or {}).get("edit_dark"):
+        # V87: each letter channel at most the carried body under it x the keyframe's letter over its own body
+        n = int(c.get("edit_dark_px", 15)) | 1
+        kf32 = kw.astype(np.float32)
+        kb = np.stack([grey_closing(kf32[..., k], size=(n, n)) for k in range(3)], -1)
+        rc = np.clip(gaussian_filter(kf32, (0.6, 0.6, 0)) / np.maximum(gaussian_filter(kb, (0.6, 0.6, 0)),
+                                                                         float(c.get("edit_dark_floor", 8.0))), 0, 1)
+        cb = np.stack([grey_closing(o[..., k], size=(n, n)) for k in range(3)], -1)
+        let = binary_dilation(_dark_marks(kw, n, float(c.get("edit_dark_thresh", 6.0))), iterations=1)
+        wl = np.clip(gaussian_filter(let.astype(np.float32), 0.7) * 1.5, 0, 1)[..., None]
+        o = o * (1 - wl) + np.minimum(o, cb * rc) * wl
     out = ref.copy()
-    out[y0:y1, x0:x1] = np.where(m[..., None], np.clip(kw + light + 0.5, 0, 255), r).astype(np.uint8)
+    out[y0:y1, x0:x1] = np.where(m[..., None], np.clip(o + 0.5, 0, 255), r).astype(np.uint8)
     return out, lock
+
+
+def _dark_marks(u8, n, thr, rel=None, chroma=None):
+    """Dark marks (print) of an RGB crop: luminance `thr` levels below an n px grey closing, and with rel also below
+    it by that share of it. With chroma (V89), also dark in the brightest channel: that depth at least chroma times
+    the luminance depth (a coloured shadow is dark in some channels only)."""
+    x = u8.astype(np.float32)
+    L = (x * np.array([0.3, 0.59, 0.11], np.float32)).sum(-1)
+    D = grey_closing(L, size=(n, n)) - L
+    m = (D > thr) & (D > rel * (D + L)) if rel is not None else D > thr
+    if chroma is not None:
+        V = x.max(-1)
+        m &= (grey_closing(V, size=(n, n)) - V) >= chroma * D
+    return m
+
+
+def _keep_contained(m, near, share, tall):
+    """m's 8-connected pieces inside `near`, without the tall ones (height over `tall` times width) that lie mostly
+    (under `share` of their px) outside it (V91): a clear bottle's wall line running down past the text. Long level
+    print (a rule) is kept."""
+    lab, n = ndi.label(m, np.ones((3, 3)))
+    if not n:
+        return m & near
+    tot = ndi.sum(m, lab, range(1, n + 1))
+    ins = ndi.sum(m & near, lab, range(1, n + 1))
+    hw = np.array([(sl[0].stop - sl[0].start) / max(1, sl[1].stop - sl[1].start) for sl in ndi.find_objects(lab)])
+    drop = (np.asarray(ins) < share * np.maximum(np.asarray(tot), 1)) & (hw > tall)
+    return np.r_[False, ~drop][lab] & near
+
+
+def _drop_small(m, k):
+    """m without its 8-connected pieces under k px."""
+    lab, n = ndi.label(m, np.ones((3, 3)))
+    if not n or k <= 1:
+        return m
+    return np.r_[False, ndi.sum(m, lab, range(1, n + 1)) >= k][lab]
+
 
 
 def _composite_edit(src, s, r, chc, ed, box, c, blur):
     """ink "edit": the render's own pixels over the keyframe's edit carried onto this frame (V76)."""
     extra = int(np.ceil(0.5 * blur[1])) if blur is not None else 0
-    reg = binary_dilation(ed, iterations=int(c["grow"]) + extra) & chc
+    if c.get("edit_dark"):
+        # V87: only the letters, the keyframe's (in the carried render) and this frame's own old print, near the ink
+        n = int(c.get("edit_dark_px", 15)) | 1
+        q = c.get("edit_dark_chroma", 0.8)
+        q = None if q is None else float(q)
+        near = binary_dilation(ed, iterations=3)
+        sh, tl = float(c.get("edit_dark_share", 0.6)), float(c.get("edit_dark_tall", 2.0))
+        ed = (_keep_contained(_dark_marks(r, n, float(c.get("edit_dark_thresh", 6.0)), chroma=q), near, sh, tl) |
+              _keep_contained(_dark_marks(s, n, 3.0, float(c.get("edit_dark_rel", 0.06)), chroma=q), near, sh, tl))
+        ed = _drop_small(ed, int(c.get("edit_dark_min_px", 8)))
+        reg = binary_dilation(ed, iterations=2 + extra) & chc
+    else:
+        reg = binary_dilation(ed, iterations=int(c["grow"]) + extra) & chc
     a = np.clip(gaussian_filter(reg.astype(np.float32), float(c["sigma"])) * 1.5, 0, 1) * chc
     tgt = r.astype(np.float32)
     if blur is not None:                            # motion blur along the label's own motion (shutter x speed)

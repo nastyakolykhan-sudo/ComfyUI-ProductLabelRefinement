@@ -544,6 +544,9 @@ class ProductLabelFindKeyframe:
                                              # same tube's bounce: 0.28) ...
     LOST_SHAPE = 0.90                        # ... or its silhouette changed under this (imgauto.coverage's redrawn;
                                              # 0.84 on the box's front, a bounce 0.98): a shot of its own (V83)
+    TIE_SHARP = 0.05                         # of the frames tied for the pick, one this much sharper than the middle one is taken
+    ALT_SHARP = 0.1                          # a shot's second-choice keyframe frame: this much sharper than the
+    ALT_APART = 2                            # pick (keypick's sharp term), this many frames or more from it
     STEP = 3                                 # where the track holds no run of the product for SHORT frames or more,
                                              # SAM 3 looks for it again on every STEP-th frame (V83: a serum's track
                                              # lost it under its box's sleeve and never took up the serum drawn on the
@@ -583,8 +586,11 @@ class ProductLabelFindKeyframe:
     @staticmethod
     def _entry(r, p):
         s = r["shot"][0]
-        return {"shot": r["shot"], "keyframe_frame": p["k"], "score": r["score"],
-                "in_view": {"first": s + p["view"][0], "last": s + p["view"][-1], "frames": len(p["view"]), "of": p["n"]}}
+        e = {"shot": r["shot"], "keyframe_frame": p["k"], "score": r["score"],
+             "in_view": {"first": s + p["view"][0], "last": s + p["view"][-1], "frames": len(p["view"]), "of": p["n"]}}
+        if p.get("alt") is not None:
+            e["alt_frame"] = int(p["alt"])
+        return e
 
     def _pick(self, frames, s, e, T, best_t, probes, pm, mask_given, masks, model, conditioning, Rm):
         """The keyframe frame of shot s-e (clip frames, e included): SAM 3 tracked through it from its best probe (or
@@ -629,7 +635,24 @@ class ProductLabelFindKeyframe:
         near = [r for r in ranking if r["score"] >= (1.0 - self.TIE) * top_s]
         mid = (view[0] + view[-1]) / 2
         best = min(near, key=lambda r: (abs(r["t"] - mid), -r["score"]))
+
+        # by the frames' own detail (stats), not keypick's term: that is capped at the shot's 95th percentile, and in a
+        # short shot the pick and the sharper frame both read 1.0 (Shoal 147: 9.07, 149: 9.66, both 1.0)
+        def sharp_(r):
+            return float(stats[int(r["t"])].get("sharp") or 0.0)
+        # ... unless one of them is TIE_SHARP sharper than that: the sharpest of those (Shoal 144-151: 147 and 149
+        # tied at 0.891, 147 still smeared by the move into the shot and its print fixed doubled, a line wider than
+        # the generated one; 149 6.5 % sharper and fixed clean. The other shots' sharpest tied frames 0.8-4.5 %)
+        sharper = [r for r in near if not r["flags"] and sharp_(r) >= (1.0 + self.TIE_SHARP) * sharp_(best)]
+        if sharper:
+            best = max(sharper, key=sharp_)
+        # a second choice, run only where the pick's keyframe fails its audit (Every Shot): the best-scored frame
+        # sharper than it by ALT_SHARP, ALT_APART frames or more away, not partial
+        sh0 = sharp_(best)
+        alt = next((r for r in ranking if abs(int(r["t"]) - int(best["t"])) >= self.ALT_APART
+                    and "partial" not in r["flags"] and sharp_(r) >= (1.0 + self.ALT_SHARP) * sh0), None)
         return {"k": s + int(best["t"]), "view": view, "n": n, "best": best, "near": near, "ranking": ranking,
+                "alt": s + int(alt["t"]) if alt is not None else None,
                 "track": tr}
 
     def _track(self, frames, s, e, t0, mask0, mask_given, masks, model, conditioning):
@@ -1292,12 +1315,16 @@ class ShotFailed:
 GUARD = "ProductLabelGuarded/"
 
 
-def _guarded(ct):
+QUIET = "ProductLabelGuardedQuiet/"
+
+
+def _guarded(ct, quiet=False):
     """The class name of a guarded twin of node class ct, registered on first use: it runs ct's own function, and
     where that raises, or any input is a ShotFailed, it passes a ShotFailed on through every output (so a stop in one
-    shot's run doesn't stop the job). Every Shot runs each other shot's nodes as these twins."""
+    shot's run doesn't stop the job). Every Shot runs each other shot's nodes as these twins. quiet: never an output
+    node (ComfyUI runs an expansion's output nodes whatever needs them), so a second choice runs only when asked for."""
     import nodes as core
-    name = GUARD + ct
+    name = (QUIET if quiet else GUARD) + ct
     if name in core.NODE_CLASS_MAPPINGS:
         return name
     base = core.NODE_CLASS_MAPPINGS[ct]
@@ -1313,7 +1340,7 @@ def _guarded(ct):
         RETURN_TYPES = tuple(base.RETURN_TYPES)
         RETURN_NAMES = tuple(getattr(base, "RETURN_NAMES", None) or base.RETURN_TYPES)
         FUNCTION = "run"
-        OUTPUT_NODE = bool(getattr(base, "OUTPUT_NODE", False))
+        OUTPUT_NODE = False if quiet else bool(getattr(base, "OUTPUT_NODE", False))
         CATEGORY = CATEGORY + "/guarded"
 
         @classmethod
@@ -1343,9 +1370,9 @@ def _guarded(ct):
                 print(f"every shot WARN {ct} stopped: {str(e)[:300]}")
                 return tuple([ShotFailed(f"{ct}: {e}")] * n_out)
 
-    Twin.__name__ = "Guarded_" + "".join(ch if ch.isalnum() else "_" for ch in ct)
+    Twin.__name__ = ("GuardedQuiet_" if quiet else "Guarded_") + "".join(ch if ch.isalnum() else "_" for ch in ct)
     core.NODE_CLASS_MAPPINGS[name] = Twin
-    core.NODE_DISPLAY_NAME_MAPPINGS[name] = f"{ct} (guarded, Every Shot)"
+    core.NODE_DISPLAY_NAME_MAPPINGS[name] = f"{ct} (guarded{', second choice' if quiet else ''}, Every Shot)"
     return name
 
 
@@ -1441,24 +1468,33 @@ class ProductLabelEveryShot:
         g = GraphBuilder()
         gather = {"frames": me["frames"], "keyframe_report": me["keyframe_report"], "main_frames": me["shot_frames"],
                   "main_masks": me["shot_masks"], "main_keyframe": me["keyframe"], "main_shot": me["shot"]}
-        for j, x in enumerate(extras, 1):
-            k = int(x["keyframe_frame"])
+        def copy(pre, k, quiet=False):
             for n in clone:
-                node = g.node(_guarded(dynprompt.get_node(n)["class_type"]), f"s{j}_{n}")
+                node = g.node(_guarded(dynprompt.get_node(n)["class_type"], quiet), f"{pre}_{n}")
                 node.set_override_display_id(n)
             for n in clone:
-                node = g.lookup_node(f"s{j}_{n}")
+                node = g.lookup_node(f"{pre}_{n}")
                 for name, v in dynprompt.get_node(n)["inputs"].items():
                     if _is_link(v) and v[0] == src:
                         node.set_input(name, k if int(v[1]) == 0 else v)
                     elif _is_link(v) and v[0] in clone:
-                        node.set_input(name, g.lookup_node(f"s{j}_{v[0]}").out(int(v[1])))
+                        node.set_input(name, g.lookup_node(f"{pre}_{v[0]}").out(int(v[1])))
                     else:
                         node.set_input(name, v)
 
             def out(key):
                 v = ends[key]
-                return g.lookup_node(f"s{j}_{v[0]}").out(int(v[1])) if v[0] in clone else v
+                return g.lookup_node(f"{pre}_{v[0]}").out(int(v[1])) if v[0] in clone else v
+            return out
+
+        for j, x in enumerate(extras, 1):
+            out = copy(f"s{j}", int(x["keyframe_frame"]))
+            if x.get("alt_frame") is not None:
+                # its second choice, quiet: Gather asks for it only where the first's audit fails
+                out_a = copy(f"a{j}", int(x["alt_frame"]), quiet=True)
+                gather.update({f"alt_keyframe_{j}": out_a("template_keyframe"),
+                               f"alt_report_{j}": out_a("template_report"),
+                               f"alt_masks_{j}": out_a("shot_masks"), f"alt_shot_{j}": out_a("shot")})
 
             a, b = x["shot"]
             nm = g.node(_guarded("ProductLabelAuditName"), f"s{j}_name", report=out("template_report"),
@@ -1482,6 +1518,10 @@ class ProductLabelEveryShotGather:
             opt[f"report_{j}"] = ("STRING", {"forceInput": True})
             opt[f"masks_{j}"] = ("MASK",)
             opt[f"shot_{j}"] = ("STRING", {"forceInput": True})
+            opt[f"alt_keyframe_{j}"] = ("IMAGE", {"lazy": True})
+            opt[f"alt_report_{j}"] = ("STRING", {"forceInput": True, "lazy": True})
+            opt[f"alt_masks_{j}"] = ("MASK", {"lazy": True})
+            opt[f"alt_shot_{j}"] = ("STRING", {"forceInput": True, "lazy": True})
         return {"required": {"frames": ("IMAGE",), "keyframe_report": ("STRING", {"forceInput": True}),
                              "main_frames": ("IMAGE",), "main_masks": ("MASK",), "main_keyframe": ("IMAGE",),
                              "main_shot": ("STRING", {"forceInput": True})},
@@ -1492,6 +1532,22 @@ class ProductLabelEveryShotGather:
     FUNCTION = "gather"
     CATEGORY = CATEGORY
     DESCRIPTION = "Every Shot's own: the shots' keyframes and masks put together for Refine (Video)."
+
+    ALT = ("keyframe", "report", "masks", "shot")
+
+    @staticmethod
+    def _first_fails(kw, j):
+        """Shot j's first keyframe stopped or failed its audit (its second choice is then asked for)."""
+        if any(isinstance(kw.get(f"{k}_{j}"), ShotFailed) for k in ProductLabelEveryShotGather.ALT):
+            return True
+        return kw.get(f"report_{j}") is not None and bool(_audit_fails(kw.get(f"report_{j}")))
+
+    def check_lazy_status(self, **kw):
+        need = []
+        for j in range(1, MAX_SHOTS + 1):
+            if f"alt_report_{j}" in kw and self._first_fails(kw, j):
+                need += [f"alt_{k}_{j}" for k in self.ALT if kw.get(f"alt_{k}_{j}") is None]
+        return need
 
     def gather(self, frames, keyframe_report, main_frames, main_masks, main_keyframe, main_shot, **kw):
         kr = json.loads(keyframe_report)
@@ -1507,11 +1563,28 @@ class ProductLabelEveryShotGather:
             if j > MAX_SHOTS:
                 left.append({"shot": x["shot"], "why": f"over {MAX_SHOTS} other shots"})
                 continue
+            first_why = None
+            if x.get("alt_frame") is not None and self._first_fails(kw, j) and kw.get(f"alt_report_{j}") is not None:
+                # the first keyframe stopped or failed its audit: its sharper second choice, if it passes, stands in
+                bad_ = next((kw.get(f"{k}_{j}") for k in self.ALT if isinstance(kw.get(f"{k}_{j}"), ShotFailed)), None)
+                first_why = (f"frame {x['keyframe_frame']}: " +
+                             ("its run stopped: " + bad_.why[:300] if bad_ is not None else "its audit failed: " +
+                              "; ".join(f"{f['check']}" for f in _audit_fails(kw.get(f"report_{j}")))))
+                alt_ok = not any(isinstance(kw.get(f"alt_{k}_{j}"), ShotFailed) for k in self.ALT) and \
+                    not _audit_fails(kw.get(f"alt_report_{j}"))
+                print(f"every shot {x['shot'][0]}-{x['shot'][1]}: {first_why}; second choice frame "
+                      f"{x['alt_frame']} " + ("passes" if alt_ok else "fails too"))
+                if alt_ok:
+                    for k in self.ALT:
+                        kw[f"{k}_{j}"] = kw[f"alt_{k}_{j}"]
+                    x = dict(x, keyframe_frame=int(x["alt_frame"]), second_choice_for=first_why)
+                else:
+                    first_why = f"{first_why}; second choice frame {x['alt_frame']} failed too"
             bad = next((kw.get(f"{k}_{j}") for k in ("keyframe", "report", "masks", "shot")
                         if isinstance(kw.get(f"{k}_{j}"), ShotFailed)), None)
             if bad is not None:
                 left.append({"shot": x["shot"], "keyframe_frame": x["keyframe_frame"],
-                             "why": "its run stopped: " + bad.why[:600]})
+                             "why": "its run stopped: " + bad.why[:600] + (f" ({first_why})" if first_why else "")})
                 continue
             if kw.get(f"keyframe_{j}") is None or kw.get(f"shot_{j}") is None:
                 left.append({"shot": x["shot"], "why": "its keyframe wasn't made"})
@@ -1522,7 +1595,8 @@ class ProductLabelEveryShotGather:
             if fails:
                 # a keyframe that fails its audit would go into every frame of its shot: the shot stays as generated
                 left.append({"shot": [a, b], "keyframe_frame": x["keyframe_frame"], "why": "its keyframe's audit failed: " +
-                             "; ".join(f"{f['check']}: {f['text']}" for f in fails)})
+                             "; ".join(f"{f['check']}: {f['text']}" for f in fails) +
+                             (f" ({first_why})" if first_why else "")})
                 continue
             again = x.get("from") == "lost and found again"
             inside = any(y["shot"][0] <= a and b <= y["shot"][1] for y in shots)
@@ -1538,7 +1612,8 @@ class ProductLabelEveryShotGather:
                 "shot": [a, b], "keyframe_frame": int(x["keyframe_frame"]), "masks": m,
                 "keyframe": kw[f"keyframe_{j}"][:1],
                 "from": "lost and found again inside the shot (V83)" if again and inside else
-                        "its own keyframe frame (stills branch)"})
+                        ("its second-choice keyframe frame (stills branch; the first, " + x["second_choice_for"] + ")"
+                         if x.get("second_choice_for") else "its own keyframe frame (stills branch)")})
         shots.sort(key=lambda y: y["shot"][0])
         found.sort(key=lambda y: y["shot"][0])
         info = {"shots": [{k: v for k, v in y.items() if k in ("shot", "keyframe_frame", "from")}

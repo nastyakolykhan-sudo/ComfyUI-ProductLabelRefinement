@@ -4,6 +4,48 @@ The video engine's version is `imgvideo.__version__`. It is developed in the Com
 
 Every release passes the video fixtures (`examples/video/regression.json`) at 0 px. Bump the minor version for any change that alters a render (then re-baseline the fixtures and say which), and the patch version for one that doesn't.
 
+## 0.23.0 (2026-12-17)
+
+Dark print on a clear glass bottle, carried through a clip (the Shoal bluefin clip, 241 frames, six shots). The edit
+carry (0.16.0) was built for light print on an opaque body; on dark print over glass it pasted the keyframe's glass
+round every word and the review read the glass as print. Only the printed route with dark print changes: light print
+and the label route render as before.
+
+- **render.alpha "print" on the edit carry, whatever the polarity** (V83): `avj.build` gave dark print the whole label
+  band ("label"), which ignored print_alpha and re-rendered the label from the keyframe, its light pasted on frames lit
+  otherwise (a pale block on 96-101 under a light sweep). The settings' own render.alpha still wins.
+- **`print_alpha.edit_dark`** (V87, set by the printed route for dark print): the blend covers only the letters (the
+  keyframe's and this frame's own old print, each a 15 px top-hat, near the ink, grown 2 px), not the whole ink grown,
+  and each letter channel is at most this frame's carried body x the keyframe's letter/body ratio. Before, the
+  keyframe's glass was blended round every word (pale rounded boxes on 96-101) and its additive light lifted red on
+  letters whose red the keyframe had clipped (SILVERSIDE, PARFUM magenta). `edit_dark_px` 15, `edit_dark_thresh` 6,
+  `edit_dark_rel` 0.06, `edit_dark_floor` 8.
+- **Marks dark in every channel only** (V89): `edit_dark_chroma` 0.8, a mark's depth in its brightest channel at least
+  0.8 of its luminance depth (print 1.35-1.6; the glass wall's blue shadow band 0.3-0.56, which left a blue crescent by
+  the formula's "C"). Marks under `edit_dark_min_px` (8) px are dropped.
+- **Tall marks outside the edit are the wall** (V91): a mark over `edit_dark_tall` (2) times as tall as it is wide
+  with under `edit_dark_share` (0.6) of its px inside the keyframe's edit grown 3 px is left out (a wall line running
+  down past MOLAR / ODOUR / BY was carried as print). Long level print (a rule) is kept. kf_kept on 96-110 0.953 ->
+  0.933.
+- **Review, seam** (V88): `frame_measures(seam=False)` where only the letters change (edit_dark): the changed px hug
+  the ink, and the "patch edge" seam_steps read was the letters' own edge.
+- **Review, lock** (V88): `lock_pair(max_move=10)`: a pair where the print moves over 10 px is skipped (a 14.7 px move
+  smeared the ring, and a line read 2.6 px against it with the output in place).
+- **Review, ghost** (V90): `Ghost.only_edit`: with edit_dark, the ghost check reads only where the keyframe changed its
+  own source frame, grown 6 px. Elsewhere the output is the source on purpose (partial correlation 1.0: the glass
+  wall's streaks flagged ghost on 96-104, 37 of 43 blocks on 96 at 1.0 with output = source). 96-110: ghost on 12
+  frames -> none.
+- **Review, keyframe_old_left polarity** (pitfall 134): dark print is read the other way (below a grey closing), and
+  marks longer than 4 x 15 px are left out (the glass's walls, shoulder and base). Read as light, dark print's gaps
+  between new letters read 0.38-0.52 on every Shoal shot, its keyframes clean; read as dark 0.03-0.17.
+
+Shoal, default inputs, full clip (local ComfyUI): REVIEW-FAIL, refined 133 frames, kf_kept 0.973. Shots 0-40 and
+111-136 pass. Still flagged: `lock` on 96-110 (9 frames), 189-198 (8) and 199-240 (20, worst 0.73 px against 0.6);
+ghost on 2 and drop on 1 of 144-151; 41-65 left as generated (the packshot's outline leaves 9 % of the mask
+uncovered). Lock with the print lock off reads the same on 96-110 (8 frames), so the lock itself isn't the cause;
+open. Not run: the video fixtures (`examples/video/regression.json`) and `tools/check_all.sh`: re-baseline before
+merging.
+
 ## 0.22.0 (2026-12-10)
 
 A product cropped by the frame (pitfall V84). Body snap places the label at the keyframe's proportion between the body's

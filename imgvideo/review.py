@@ -205,14 +205,17 @@ def matte_overlap(m0, m1):
     return float((m0 & sh).sum() / max((m0 | sh).sum(), 1))
 
 
-def frame_measures(src_u8, out_u8, matte, prev=None):
-    """The image measures of one delivered frame (prev: the previous frame's (src, matte) for the cut test)."""
+def frame_measures(src_u8, out_u8, matte, prev=None, seam=True):
+    """The image measures of one delivered frame (prev: the previous frame's (src, matte) for the cut test). seam=False
+    where only the letters change (the dark edit carry, V87): the changed px then hug the ink, and the "patch's edge"
+    seam_steps reads is the letters' own edge (V88)."""
     ch = np.any(out_u8 != src_u8, -1)
     r = {"changed_px": int(ch.sum()), "matte_px": int(matte.sum()), "detail": round(detail(src_u8, binary_erosion(matte, iterations=4)), 6),
          "in_frame": not bool(matte[0].any() or matte[-1].any() or matte[:, 0].any() or matte[:, -1].any())}
     lab = label_region(ch)
     if lab.sum() > 2000:
-        r["seam"] = seam_steps(src_u8, out_u8, matte, lab)
+        if seam:
+            r["seam"] = seam_steps(src_u8, out_u8, matte, lab)
         r["fix_levels"] = round(float(np.abs(srgb_lum(out_u8) - srgb_lum(src_u8))[lab].mean()), 3)
         # the fix's strength over the product (fade, V72): the change summed over the matte, per matte px. Light print
         # on a light body moves the label's mean luminance 1-2 levels and the source's own light swings it; a mean over
@@ -394,6 +397,21 @@ class Ghost:
         if glass is not None:
             self.inner = self.inner & ~(glass(self.grid.u, self.grid.v) > 0.5)
 
+    def only_edit(self, kf_u8, kf_src_u8, H, levels=4.0, grow=6):
+        """Read only where the keyframe changed its own source frame, grown `grow` px (V90): the dark edit carry
+        (render.print_alpha.edit_dark, V87) changes only the keyframe's edit and keeps the frame's own glass
+        everywhere else, so there the output is the source on purpose and its partial correlation is 1.0. On Shoal's
+        clear bottle the glass wall's streaks behind the label flagged 96-104 that way (37 of 43 blocks on 96 read
+        1.0 with output = source to the level), whatever the print looked like. Old print the keyframe fixed stays
+        in the edit, so a ghost of it on another frame is still read."""
+        if kf_u8.shape[:2] != kf_src_u8.shape[:2]:
+            return
+        kf_u8, kf_src_u8 = kf_u8[..., :3], kf_src_u8[..., :3]
+        D = gaussian_filter(np.abs(kf_u8.astype(np.float32) - kf_src_u8.astype(np.float32)).max(-1), 0.7) > levels
+        E = binary_dilation(D, iterations=int(grow)).astype(np.uint8) * 255
+        e, ve = self.grid.unwarp(np.repeat(E[..., None], 3, -1), self.art.local(H))
+        self.inner = self.inner & ve & (e[..., 0] > 0.5)
+
     def __call__(self, out_u8, src_u8, matte, H_out, H_src, min_rs=0.4):
         g, b = self.grid, self.block
         ro, vo = g.unwarp(out_u8, self.art.local(H_out), matte)
@@ -463,23 +481,42 @@ def keyframe_kept(kf_u8, src_u8, out_u8, matte, levels=4.0, p90=8.0, inset=2.0, 
     return round(1.0 - float((miss & E).sum()) / float(E.sum()), 4)
 
 
-def keyframe_old_left(kf_u8, src_u8, matte, size=15, edit=4.0, reach=12, inset=6, stroke=0.06, lit=0.015):
+def keyframe_old_left(kf_u8, src_u8, matte, size=15, edit=4.0, reach=12, inset=6, stroke=0.06, lit=0.015,
+                      polarity="light", long_=4.0):
     """The old light print a keyframe left round its new print (V79): carried onto every frame, it shows under the new
     letters on all of them (a coloured pump's blurred wordmark, filled through an opening narrower than its strokes,
     glowed as soft boxes round each new letter). Over the keyframe's edit grown `reach` px, `inset` px inside the
     matte, off its strokes (`stroke` linear above the body, grown 2 px): the share of px still `lit` linear above the
     body, the body a `size` px grey opening (wider than the old print's strokes: pipeline.body_open), smoothed.
     Measured: the rejected keyframe 0.346, the same fixed 0.088; approved ones 0.041, 0.111, a printed sleeve's 0.139.
+    polarity (the job's print): dark print is read the other way, `lit` linear below the body (a `size` px grey
+    closing), and marks longer than `long_` x `size` px are left out (a clear bottle's walls, shoulder and base, as
+    dark as print). Read as light, dark print's own gaps between its new letters stood above the opening over them:
+    Shoal 0.38-0.52 on every shot, its keyframes clean; read as dark 0.03-0.17 (pitfall 134). "both": the higher.
     -> share, or None (under 500 px to read)"""
     L = lin_lum(kf_u8)
     inner = binary_erosion(matte, iterations=inset)
-    body = gaussian_filter(ndi.grey_opening(np.where(inner, L, 1.0), size=(size, size)), size / 3)
-    R = (L - body) * inner
-    zone = binary_dilation(np.abs(kf_u8.astype(np.int16) - src_u8.astype(np.int16)).max(-1) > edit, iterations=reach) & \
-        inner & ~binary_dilation(R > stroke, iterations=2)
-    if zone.sum() < 500:
-        return None
-    return round(float((R[zone] > lit).mean()), 4)
+    changed = binary_dilation(np.abs(kf_u8.astype(np.int16) - src_u8.astype(np.int16)).max(-1) > edit, iterations=reach)
+    shares = []
+    for pol in (("light", "dark") if polarity == "both" else ("dark",) if polarity == "dark" else ("light",)):
+        if pol == "light":
+            body = gaussian_filter(ndi.grey_opening(np.where(inner, L, 1.0), size=(size, size)), size / 3)
+            R = (L - body) * inner
+        else:
+            body = gaussian_filter(ndi.grey_closing(np.where(inner, L, 0.0), size=(size, size)), size / 3)
+            R = (body - L) * inner
+        zone = changed & inner & ~binary_dilation(R > stroke, iterations=2)
+        if zone.sum() < 500:
+            continue
+        hit = zone & (R > lit)
+        if pol == "dark" and hit.any():
+            lab, n = ndi.label(hit, structure=np.ones((3, 3), bool))
+            far = [j for j, sl in enumerate(ndi.find_objects(lab), 1) if sl is not None and
+                   max(sl[0].stop - sl[0].start, sl[1].stop - sl[1].start) > long_ * size]
+            if far:
+                hit &= ~np.isin(lab, far)
+        shares.append(float(hit.sum()) / float(zone.sum()))
+    return round(max(shares), 4) if shares else None
 
 
 def doubled(art, out_u8, src_u8, matte, H, polarity="light", clear=2, edge=4, tophat=15, thresh=0.03, piece=3, ends=32,

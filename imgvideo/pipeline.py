@@ -2021,6 +2021,14 @@ def _review(J, parts, ll_path, arrays=None):
                                                  shimmer_levels=float(cf["shimmer_levels"]),
                                                  shimmer_block=int(cf["shimmer_block"])))
             ctx[id(P)]["glitter"].exclude(glass)
+            # the dark edit carry changes only the letters (V87): no patch edge to read a seam on (V88)
+            ctx[id(P)]["seam"] = not bool((rcv.get("print_alpha") or {}).get("edit_dark"))
+            if (rcv.get("print_alpha") or {}).get("edit_dark") and getattr(P, "kf", None) is not None:
+                # ... and keeps the frame's own glass round it: the ghost check reads only the keyframe's edit (V90)
+                a_ = P.anchor - P.s0
+                if 0 <= a_ < len(res["smooth"]) and res["smooth"][a_] is not None:
+                    fa = src[P.anchor - lo] if lo <= P.anchor < hi else P.media.frames(P.anchor, P.anchor + 1)[0]
+                    gh.only_edit(P.kf, fa, maps.get(P.anchor, res["smooth"][a_]))
             if (rcv.get("print_alpha") or {}).get("ink") == "edit" and getattr(P, "kf", None) is not None:
                 # ink "edit" (V76): the keyframe carried onto each frame is the label's own print (review.doubled)
                 a_ = P.anchor - P.s0
@@ -2050,7 +2058,7 @@ def _review(J, parts, ll_path, arrays=None):
             m = P.key(t, H)
         else:
             m = base_mk[i] if base_mk is not None else np.zeros(src.shape[1:3], bool)
-        r = rv.frame_measures(src[i], out[i], m, prev)
+        r = rv.frame_measures(src[i], out[i], m, prev, seam=c.get("seam", True) if P is not None else True)
         if P is not None and r["changed_px"] > 300:
             Ho = c["maps"].get(T, H)
             r.update(shot=c["shot"], gap=rv.limb_gap(Ho, m, c["v"]), shear=rv.shear_of(H), pts=rv.shape_points(H, c["G"]),
@@ -2850,6 +2858,14 @@ def refine(frames, masks, keyframes, settings=None, keyframe_frames=None, fps=24
             for k in PRINTED_OFF:
                 vj["render"].pop(k, None)
             vj["render"]["print_alpha"] = dict(vj["render"].get("print_alpha") or {}, **PRINTED_ALPHA)
+            if polarity == "dark":
+                # dark print: blend only the letters, their channels no lighter than the keyframe's ratio (V87)
+                vj["render"]["print_alpha"]["edit_dark"] = True
+            # the edit carry needs render.alpha "print", whatever the print's polarity: avj.build gives dark print the
+            # whole label band ("label"), which ignored print_alpha and re-rendered the whole label from the keyframe,
+            # its light pasted on frames lit otherwise (V83: Shoal's dark print, a pale block on 96-101 under a light
+            # sweep). The settings' own render.alpha still wins (merged below)
+            vj["render"]["alpha"] = "print"
             d["printed_body"] = {"surface": "profile" if tube else anchor.get("model"), "print_alpha": PRINTED_ALPHA,
                                  "off": list(PRINTED_OFF)}
         vj = _merge(vj, {k: cfg[k] for k in SETTINGS_SECTIONS if k in cfg})
@@ -2977,7 +2993,8 @@ def refine(frames, masks, keyframes, settings=None, keyframe_frames=None, fps=24
                     kept.append(kv)
                 # ... and every frame gets what the keyframe left of the old print round its new print (V79)
                 ko = rv.keyframe_old_left(J.kf, frames[fk], masks[fk],
-                                          int((J.v.get("render") or {}).get("body_open") or BODY_OPEN))
+                                          int((J.v.get("render") or {}).get("body_open") or BODY_OPEN),
+                                          polarity=(J.v.get("render") or {}).get("polarity", "light"))
                 if ko is not None:
                     old.append(ko)
         if review is not None and kept:

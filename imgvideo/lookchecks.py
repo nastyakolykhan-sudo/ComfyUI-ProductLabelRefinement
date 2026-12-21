@@ -196,7 +196,8 @@ def _lk(a, b, m, d0, steps=5, fit=False):
     return d
 
 
-def lock_pair(s0, s1, o0, o1, region=None, min_px=150, pad=10, levels=12.0, ring=20, fit_min=0.85, min_print=0.05):
+def lock_pair(s0, s1, o0, o1, region=None, min_px=150, pad=10, levels=12.0, ring=20, fit_min=0.85, min_print=0.05,
+              max_move=10.0):
     """lock (the edit carry, V77): per edited line (the px the clip changed by `levels` or more, grown 3 px, a component
     of min_px or more; the soft rim of the carry joins every line into one region), the new letters' motion less the
     generated print's round them: a `ring` px band round the line, off the changed px, where the output is the source
@@ -206,7 +207,9 @@ def lock_pair(s0, s1, o0, o1, region=None, min_px=150, pad=10, levels=12.0, ring
     ring isn't the same print moved (correlation under fit_min: a fast move, the generator redrawing) are skipped, and
     lines whose ring holds under min_print print (a plain body: a coloured pump's 0.007 read its sliding print as
     drift; the spray's rings 0.13-0.98).
-    Measured on moving frames too: the drift came while a hand left. -> [[cx, cy, dx, dy, mx, my], ...] (the line's
+    Measured on moving frames too: the drift came while a hand left. Not where the print moves over max_move px in the
+    pair (V88): a 14.7 px move on Shoal smeared the ring, and a line read 2.6 px against it with the output in place.
+    -> [[cx, cy, dx, dy, mx, my], ...] (the line's
     centre, its drift, the print's motion) or None"""
     changed = np.abs(o0.astype(np.int16) - s0.astype(np.int16)).max(-1) >= levels
     near = binary_dilation(np.abs(o0.astype(np.int16) - s0.astype(np.int16)).max(-1) > 0, iterations=3)
@@ -232,6 +235,8 @@ def lock_pair(s0, s1, o0, o1, region=None, min_px=150, pad=10, levels=12.0, ring
         if a_ is None or b_ is None or a_[1] < fit_min:
             continue
         a_ = a_[0]
+        if np.hypot(*a_) > max_move:
+            continue                         # motion-blurred pair (V88): the ring is a smear the sharp letters can't be read against
         if np.hypot(*(b_ - a_)) > 3.0:
             continue
         cy, cx = np.argwhere(c_).mean(0)
