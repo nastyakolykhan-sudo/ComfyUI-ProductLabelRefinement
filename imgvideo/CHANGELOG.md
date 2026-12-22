@@ -4,6 +4,31 @@ The video engine's version is `imgvideo.__version__`. It is developed in the Com
 
 Every release passes the video fixtures (`examples/video/regression.json`) at 0 px. Bump the minor version for any change that alters a render (then re-baseline the fixtures and say which), and the patch version for one that doesn't.
 
+## 0.24.0 (2026-12-21)
+
+Shoal, second round: the lock flags on a clear glass bottle. The review read the glass seen through the bottle as the
+print and fast pans as drift; where the drift was real, the print lock registered each line on that same glass. Light
+print and the label route render as before; the eight fixtures are unchanged (none carries the edit).
+
+- **Print lock on the letters with dark print** (V92, `print_alpha.lock_on` "auto": "letters" with edit_dark, else
+  "ring"): each edited line is registered on its own garbled letters (the keyframe's source frame carried through the
+  same mappings, `carry_keyframe(kf_src=)`) instead of the kept print round it. Over clear glass the ring is the scene
+  through the glass and moves with parallax: Shoal 96-110 held its lines ~1 px behind the print for 4 frames after a
+  pan stopped (the letters agreed on one shift, line for line; the ring's read -0.5..+0.9), 189-198 0.77 px. Lock
+  spread 96-110 1.05 -> 0.64 px, 189-198 0.77 -> 0.16. A line whose letters can't be read (under 150 px, no fit,
+  past `lock_max`) takes its ring's instead of none: Shoal 199-240's formula line by the glass wall sat at 0 on two
+  frames and jumped 1.6 px on the next (its 14 lock frames -> 2, frames 37-38 at 0.65 px, where the ring itself moves 2 px by the wall). Light print keeps the
+  ring: the spray's garbled letters are redrawn up to 0.9 px within 12 frames. "ring" or "letters" can be set.
+- **Review, lock against both references** (V92): `lock_pair` reads each line's drift as the smaller of (new letters -
+  the ring) and (new letters - the garbled letters under them) on each axis, 0 where they disagree in sign, and only on
+  near-still pairs (`max_move` 10 -> 3 px, as swim's still_px). Pans of 5-9 px (motion blur) read 0.7-2.9 px against
+  either reference with the output in place; on glass the ring alone read 4.0 px where the letters read 0.38. Shoal
+  0-40 0 flags, 199-240 16 -> 2 (above); the spray's real drift (its clip without the print lock) still flags
+  (0.88 px), its approved clips 0.25.
+- **Review, kf_kept in luminance with dark print** (V92, `keyframe_kept(lum=)`): the letter cap (V87) moves a channel
+  the keyframe pushed off on purpose (Shoal 199-240: red 17 levels under a keyframe's magenta-fringed block) and read
+  0.82 under the 0.9 limit; in luminance 0.99. A garbled line kept from the source is off in luminance too.
+
 ## 0.23.0 (2026-12-17)
 
 Dark print on a clear glass bottle, carried through a clip (the Shoal bluefin clip, 241 frames, six shots). The edit

@@ -545,6 +545,9 @@ class ProductLabelFindKeyframe:
     LOST_SHAPE = 0.90                        # ... or its silhouette changed under this (imgauto.coverage's redrawn;
                                              # 0.84 on the box's front, a bounce 0.98): a shot of its own (V83)
     TIE_SHARP = 0.05                         # of the frames tied for the pick, one this much sharper than the middle one is taken
+    TIE_NEAR = 3                             # ... within this many frames of it (the same moment, V94: a pump's lead
+                                             # shot tied 55-57 and 84-100; 88, 31 frames on and the bottle tilted, was
+                                             # taken and its copy block came out past the bottle's edge)
     ALT_SHARP = 0.1                          # a shot's second-choice keyframe frame: this much sharper than the
     ALT_APART = 2                            # pick (keypick's sharp term), this many frames or more from it
     STEP = 3                                 # where the track holds no run of the product for SHORT frames or more,
@@ -643,7 +646,8 @@ class ProductLabelFindKeyframe:
         # ... unless one of them is TIE_SHARP sharper than that: the sharpest of those (Shoal 144-151: 147 and 149
         # tied at 0.891, 147 still smeared by the move into the shot and its print fixed doubled, a line wider than
         # the generated one; 149 6.5 % sharper and fixed clean. The other shots' sharpest tied frames 0.8-4.5 %)
-        sharper = [r for r in near if not r["flags"] and sharp_(r) >= (1.0 + self.TIE_SHARP) * sharp_(best)]
+        sharper = [r for r in near if not r["flags"] and abs(int(r["t"]) - int(best["t"])) <= self.TIE_NEAR and
+                   sharp_(r) >= (1.0 + self.TIE_SHARP) * sharp_(best)]
         if sharper:
             best = max(sharper, key=sharp_)
         # a second choice, run only where the pick's keyframe fails its audit (Every Shot): the best-scored frame

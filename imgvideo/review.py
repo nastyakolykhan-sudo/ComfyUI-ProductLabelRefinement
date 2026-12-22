@@ -463,12 +463,16 @@ class Ghost:
         return {"blocks": int(len(pc)), "pc": round(float(np.median(pc)), 3), "cluster": cl}
 
 
-def keyframe_kept(kf_u8, src_u8, out_u8, matte, levels=4.0, p90=8.0, inset=2.0, off=12.0):
+def keyframe_kept(kf_u8, src_u8, out_u8, matte, levels=4.0, p90=8.0, inset=2.0, off=12.0, lum=False):
     """The keyframe's edit as the clip delivers it on the keyframe's own frame (V76): the share of the edit's px
     (the keyframe off its source frame by `levels`+ in any channel, `inset` px inside the matte, in components rising
     `p90`+ somewhere: printalpha.keyframe_edit's reading) where the output is within `off` levels of the keyframe. On
-    a sleeve whose surface stopped short of its shoulder the right-hand line ends kept the source there. -> share or
-    None (under 200 edit px)"""
+    a sleeve whose surface stopped short of its shoulder the right-hand line ends kept the source there.
+    lum (V92, print_alpha.edit_dark): the output against the keyframe in luminance, not in each channel. Dark print's
+    letter cap (V87) holds each letter channel at the frame's body x the keyframe's ratio and moves a channel the
+    keyframe pushed off on purpose: Shoal 199-240 read 0.82, red 17 levels under a keyframe's magenta-fringed block,
+    0.99 in luminance; a garbled line kept from the source is off in luminance too. -> share or None (under 200 edit
+    px)"""
     D = gaussian_filter(np.abs(kf_u8.astype(np.float32) - src_u8.astype(np.float32)).max(-1), 0.7)
     E = (D > levels) & (distance_transform_edt(matte) > inset)
     lab, n = ndi.label(E, np.ones((3, 3)))
@@ -477,7 +481,9 @@ def keyframe_kept(kf_u8, src_u8, out_u8, matte, levels=4.0, p90=8.0, inset=2.0, 
         E = np.isin(lab, 1 + np.nonzero(np.asarray(q) >= p90)[0])
     if E.sum() < 200:
         return None
-    miss = gaussian_filter(np.abs(out_u8.astype(np.float32) - kf_u8.astype(np.float32)).max(-1), 0.7) > off
+    dd = out_u8.astype(np.float32) - kf_u8.astype(np.float32)
+    dd = np.abs(dd @ np.array([0.299, 0.587, 0.114], np.float32)) if lum else np.abs(dd).max(-1)
+    miss = gaussian_filter(dd, 0.7) > off
     return round(1.0 - float((miss & E).sum()) / float(E.sum()), 4)
 
 

@@ -11,9 +11,10 @@ with pass/fail flags and the setting an agent tries next (summary["actions"]). P
   ends    the same on the first and last pairs of a run the label holds: the glue's smoothing at a run's ends (edge
           "line" extrapolates the next frames' trend, "mean" doesn't; "mean" helped one product and hurt another).
   lock    (the edit carry on a body printed all over, V77) the new print drifting against the generated print it
-          replaces: per pair, the new letters' motion less the garbled ones' (Lucas-Kanade on the changed px only),
-          summed over each run, its spread within lock_frames frames over lock_px (the user: "the text on the
-          shoulder drifts a bit while the hand moves out of screen").
+          replaces: per pair, the new letters' motion less the kept print's round them and less the garbled letters'
+          under them, the smaller of the two on each axis (V92: on clear glass the ring is the scene through the
+          glass), on near-still pairs, summed over each run, its spread within lock_frames frames over lock_px (the
+          user: "the text on the shoulder drifts a bit while the hand moves out of screen").
   creep   the label creeping on a still product (V71; the user: "the label drifts slightly" over 3-4 frames of a still
           shot, 0.05-0.15 px a frame, 0.6 px in all): the label's shift less the source print's on the label's box, each by phase
           correlation (the swim's own search wanders 0.02-0.05 px a pair),
@@ -197,7 +198,7 @@ def _lk(a, b, m, d0, steps=5, fit=False):
 
 
 def lock_pair(s0, s1, o0, o1, region=None, min_px=150, pad=10, levels=12.0, ring=20, fit_min=0.85, min_print=0.05,
-              max_move=10.0):
+              max_move=3.0):
     """lock (the edit carry, V77): per edited line (the px the clip changed by `levels` or more, grown 3 px, a component
     of min_px or more; the soft rim of the carry joins every line into one region), the new letters' motion less the
     generated print's round them: a `ring` px band round the line, off the changed px, where the output is the source
@@ -207,8 +208,14 @@ def lock_pair(s0, s1, o0, o1, region=None, min_px=150, pad=10, levels=12.0, ring
     ring isn't the same print moved (correlation under fit_min: a fast move, the generator redrawing) are skipped, and
     lines whose ring holds under min_print print (a plain body: a coloured pump's 0.007 read its sliding print as
     drift; the spray's rings 0.13-0.98).
-    Measured on moving frames too: the drift came while a hand left. Not where the print moves over max_move px in the
-    pair (V88): a 14.7 px move on Shoal smeared the ring, and a line read 2.6 px against it with the output in place.
+    Measured while a hand moves too: the drift came while a hand left. Not where the print itself moves over max_move px
+    in the pair (V88; V92 near-still, as swim's still_px): a 14.7 px move on Shoal smeared the ring, and pans of 5-9 px
+    (motion blur) read 0.7-2.9 px against the ring and the garbled letters alike with the output in place.
+    Both references, each axis (V92): the drift is the smaller of (letters - ring) and (letters - the garbled letters
+    under them, the source's own print on the line px), 0 where they disagree in sign. On clear glass the ring is
+    the scene seen through the glass and moves with parallax (Shoal: a line read 4.0 px against its ring, 0.38 against
+    its garbled letters); on a printed body the garbled letters are redrawn by the generator (the spray's approved
+    clip read 0.92 against them). A real drift moves the new letters off both.
     -> [[cx, cy, dx, dy, mx, my], ...] (the line's
     centre, its drift, the print's motion) or None"""
     changed = np.abs(o0.astype(np.int16) - s0.astype(np.int16)).max(-1) >= levels
@@ -239,8 +246,13 @@ def lock_pair(s0, s1, o0, o1, region=None, min_px=150, pad=10, levels=12.0, ring
             continue                         # motion-blurred pair (V88): the ring is a smear the sharp letters can't be read against
         if np.hypot(*(b_ - a_)) > 3.0:
             continue
+        g_ = _lk(lin_lum(s0[w]), lin_lum(s1[w]), line, d0)     # the garbled letters under the new ones (V92)
+        if g_ is None:
+            continue
+        r_, l_ = b_ - a_, b_ - g_
+        dr = np.where(np.sign(r_) == np.sign(l_), np.sign(r_) * np.minimum(np.abs(r_), np.abs(l_)), 0.0)
         cy, cx = np.argwhere(c_).mean(0)
-        out.append([round(float(cx + x0), 1), round(float(cy + y0), 1)] + [round(float(v), 3) for v in (b_ - a_)] +
+        out.append([round(float(cx + x0), 1), round(float(cy + y0), 1)] + [round(float(v), 3) for v in dr] +
                    [round(float(v), 3) for v in a_])
     return out or None
 
