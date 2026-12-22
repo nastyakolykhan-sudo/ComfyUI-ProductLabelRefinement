@@ -1075,7 +1075,7 @@ def _render_one(C, J, t, frame, extras=None):
                 # keyframe frame's, under the render's light
                 lk_on = bool(pr["c"].get("lock", True))
                 out, lock_ = pa.carry_keyframe(J.kf, out, ch, H, pr["Hf"], src=frame if lk_on else None, ink=ink,
-                                               inside=J.key(t, H), c=pr["c"])
+                                               inside=J.key(t, H), c=pr["c"], kf_src=pr.get("kf_src"))
                 if lock_:
                     info["print_lock"] = lock_
             g, bl = float(ex.get("gain", 1.0)), ex.get("blur")
@@ -1622,6 +1622,7 @@ def stage_render(J, rng=None, workers=None):
         if pc["ink"] == "edit" and pts is not None:
             # the keyframe frame's mapping: the edit carry samples the keyframe itself through it (V76)
             C["print"]["Hf"] = _place(C, J, J.anchor - J.s0)[0]
+            C["print"]["kf_src"] = fr[J.anchor - J.s0]
         if rc.get("_sparkles_asked") is not None:
             print(f"print      the sparkle re-add asked for (render.sparkles {rc['_sparkles_asked']}) stays off with "
                   f"render.alpha \"print\": it ghosts the garbled print (V37); the source's glitter stays off the letters")
@@ -2988,7 +2989,8 @@ def refine(frames, masks, keyframes, settings=None, keyframe_frames=None, fps=24
             fk = J.anchor
             if (J.v.get("render") or {}).get("print_alpha", {}).get("ink") == "edit" and owner.get(fk) is J:
                 # the keyframe's whole edit carried (V76): on its own frame the clip must deliver the keyframe
-                kv = rv.keyframe_kept(J.kf, frames[fk], out[fk], masks[fk])
+                kv = rv.keyframe_kept(J.kf, frames[fk], out[fk], masks[fk],
+                                      lum=bool(pa.settings((J.v.get("render") or {}).get("print_alpha"))["edit_dark"]))
                 if kv is not None:
                     kept.append(kv)
                 # ... and every frame gets what the keyframe left of the old print round its new print (V79)

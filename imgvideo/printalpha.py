@@ -48,6 +48,9 @@ DEFAULTS = {
     "lock_print": 0.05,     # the ring's share of print (a 15 px top-hat at `thresh`, either polarity) at least this:
                             # a line on a plain body has nothing to lock to (a coloured pump's ring held 0.007 and
                             # read the body under the sliding print; the spray's rings 0.13-0.98)
+    "lock_on": "auto",      # (V92) what each line is registered on: "ring" (the kept print round it), "letters" (the
+                            # garbled letters under it: over clear glass the ring is the scene through the glass), "auto"
+                            # (letters with edit_dark, else the ring)
     "edit_dark": False,     # (ink "edit", V87) dark print: the blend covers only the letters (the keyframe's and this
                             # frame's own, each a 15 px top-hat, near the ink) grown `grow`, not the whole ink grown, and
                             # each letter channel is at most this frame's carried body x the keyframe's letter/body
@@ -96,6 +99,8 @@ def settings(spec):
     c = dict(DEFAULTS, **(spec or {}))
     if c["ink"] not in ("keyframe", "render", "edit"):
         raise ValueError(f"render.print_alpha.ink {c['ink']!r}: \"keyframe\", \"render\" or \"edit\"")
+    if c["lock_on"] not in ("auto", "ring", "letters"):
+        raise ValueError(f"render.print_alpha.lock_on {c['lock_on']!r}: \"auto\", \"ring\" or \"letters\"")
     if c["presence"] not in ("off", "match"):
         raise ValueError(f"render.print_alpha.presence {c['presence']!r}: \"off\" or \"match\"")
     return c
@@ -371,18 +376,45 @@ def _hp_lum(x, s=4.0):
     return L - gaussian_filter(L, s)
 
 
-def print_lock(kw, s, ed, inside, c):
+def _register(a, b, R):
+    """a onto b over R by Lucas-Kanade (3 steps): the d with b(x) ~ a(x + d), or None"""
+    from scipy.ndimage import shift as nd_shift
+    d = np.zeros(2)
+    for _ in range(3):
+        ai = nd_shift(a, (-d[1], -d[0]), order=1, mode="nearest")        # a(x + d)
+        gy, gx = np.gradient(gaussian_filter(ai, 0.7))
+        G = np.c_[gx[R], gy[R]]
+        M = G.T @ G
+        if np.linalg.cond(M) > 1e4:
+            break
+        d = d + np.linalg.solve(M, G.T @ (b[R] - ai[R]))
+    return d if np.isfinite(d).all() else None
+
+
+def print_lock(kw, s, ed, inside, c, kws=None):
     """ink "edit" (V77): where each edited line's keyframe sits on the generated print of this frame. The tracks can
     drift a fraction of a px off the print (0.2-0.6 px for 20 frames after a hand left a spray bottle's shoulder: the
     new line crept while the bottle stood still); the kept graphics round each line show where the print really is.
     Per edited component (the edit grown 3 px), its ring (`lock_ring` px round it, inside the matte, off the edit) is
     registered from the keyframe carried (kw) onto the source (s) by Lucas-Kanade on high-passed luminance, 3 steps,
-    at most `lock_max` px; a ring under `lock_print` print (a plain body) is skipped. -> (displacement field (dx, dy) over the crop, {"px": median |d|, "lines": n}) or (None, {})"""
-    from scipy.ndimage import shift as nd_shift
+    at most `lock_max` px; a ring under `lock_print` print (a plain body) is skipped.
+    lock_on "letters" (V92; "auto": with edit_dark): the line's own garbled letters instead, the keyframe's own frame
+    carried the same way (kws) onto this one over the edit's px. Over clear glass the ring is the scene through the
+    glass, moving with parallax: on Shoal it held a line 1 px behind its print for 4 frames after a pan stopped, where
+    the garbled letters under it agreed on one shift line for line. Light print keeps the ring: the spray's garbled
+    letters move up to 0.9 px within 12 frames as the generator redraws them, its kept graphics don't. A line whose
+    letters can't be read (under 150 px, no fit, past lock_max) takes its ring's: dropped, Shoal 199-240's formula line
+    by the glass wall stayed at 0 on the frames its letters were read past 2 px and jumped 1.6 px on the next.
+    -> (displacement field (dx, dy) over the crop, {"px": median |d|, "lines": n, "on": "ring"|"letters"}) or
+    (None, {})"""
     comp, n = ndi.label(binary_dilation(ed, iterations=3), np.ones((3, 3)))
     if not n:
         return None, {}
     A, B = _hp_lum(kw), _hp_lum(s)
+    on = lock_on(c)
+    AS = _hp_lum(kws) if on == "letters" and kws is not None else None
+    if on == "letters" and AS is None:
+        return None, {}
     ring = int(c["lock_ring"])
     near = binary_dilation(ed, iterations=2)
     ds = np.zeros((n + 1, 2), np.float32)
@@ -401,16 +433,19 @@ def print_lock(kw, s, ed, inside, c):
         R &= np.hypot(gx, gy) > 0.5
         if R.sum() < 300:
             continue
-        d = np.zeros(2)
-        for _ in range(3):
-            ai = nd_shift(a, (-d[1], -d[0]), order=1, mode="nearest")        # a(x + d)
-            gy, gx = np.gradient(gaussian_filter(ai, 0.7))
-            G = np.c_[gx[R], gy[R]]
-            M = G.T @ G
-            if np.linalg.cond(M) > 1e4:
-                break
-            d = d + np.linalg.solve(M, G.T @ (b[R] - ai[R]))
-        if np.isfinite(d).all() and np.hypot(*d) <= float(c["lock_max"]):
+        d = None
+        if AS is not None:
+            # the garbled letters under the line, on the keyframe's own frame and on this one
+            a2 = AS[w]
+            gy, gx = np.gradient(gaussian_filter(a2, 0.7))
+            R2 = binary_dilation(ed[w] & (comp[w] == i), iterations=2) & inside[w] & (np.hypot(gx, gy) > 0.5)
+            d = _register(a2, b, R2) if R2.sum() >= 150 else None
+            if d is not None and np.hypot(*d) > float(c["lock_max"]):
+                d = None
+        if d is None:
+            # the ring's (light print; or where the letters can't be read: too few px, no fit, too far)
+            d = _register(a, b, R)
+        if d is not None and np.hypot(*d) <= float(c["lock_max"]):
             ds[i] = d
             got.append(float(np.hypot(*d)))
     if not got:
@@ -419,10 +454,16 @@ def print_lock(kw, s, ed, inside, c):
     _, (iy, ix) = ndi.distance_transform_edt(comp == 0, return_indices=True)
     lab = comp[iy, ix]
     D = np.stack([gaussian_filter(ds[lab, k], 3.0) for k in range(2)])
-    return D, {"px": round(float(np.median(got)), 3), "lines": len(got)}
+    return D, {"px": round(float(np.median(got)), 3), "lines": len(got), "on": on}
 
 
-def carry_keyframe(kf_u8, ref, ch, H, Hf, sigma=3.0, src=None, ink=None, inside=None, c=None):
+def lock_on(c):
+    """print_alpha.lock_on: "ring" or "letters" ("auto": letters with edit_dark, V92)"""
+    on = str(c.get("lock_on", "auto"))
+    return ("letters" if c.get("edit_dark") else "ring") if on == "auto" else on
+
+
+def carry_keyframe(kf_u8, ref, ch, H, Hf, sigma=3.0, src=None, ink=None, inside=None, c=None, kf_src=None):
     """ink "edit" (V76): the render's pixels inside its change replaced by the keyframe's own, read once: each frame
     px through H back to label px, through Hf onto the keyframe's frame (the render reads a texture unrolled from the
     keyframe, prefiltered and supersampled: on the keyframe's own frame its letters came out 6-14 levels soft at their
@@ -433,8 +474,10 @@ def carry_keyframe(kf_u8, ref, ch, H, Hf, sigma=3.0, src=None, ink=None, inside=
     lock = {}
     if src is not None and ink is not None and c is not None:
         # print_lock (V77): each line read where the generated print is on this frame, not where the tracks put it
+        kws = keyframe_on(kf_src, H, Hf, (y0, y1, x0, x1))[0] if kf_src is not None and lock_on(c) == "letters" \
+            else None
         D, lock = print_lock(kw, src[y0:y1, x0:x1], ink[y0:y1, x0:x1],
-                             binary_erosion_(inside[y0:y1, x0:x1], 3) if inside is not None else ok, c)
+                             binary_erosion_(inside[y0:y1, x0:x1], 3) if inside is not None else ok, c, kws)
         if D is not None:
             kw, ok = keyframe_on(kf_u8, H, Hf, (y0, y1, x0, x1), D)
     m = ch[y0:y1, x0:x1] & ok
