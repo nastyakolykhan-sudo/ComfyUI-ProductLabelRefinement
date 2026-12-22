@@ -1,6 +1,6 @@
 {
  "skill": "~/Documents/Claude/silverside-skills/skills/tooling/product-label-refinement",
- "synced": "2026-12-21",
+ "synced": "2026-12-22",
  "packages": {
   "imgpost": {
    "version": "0.26.0",
@@ -30,10 +30,10 @@
    }
   },
   "imgvideo": {
-   "version": "0.23.0",
+   "version": "0.24.0",
    "files": {
-    "CHANGELOG.md": "e34eb1a095563ff9dab5bc0d058258021160ba3aca8fac340d20eaccd1ebef01",
-    "__init__.py": "28ad39dbbc5aa4f74c536471a33ef8f3c1d1fddc82c1eb2550cdd7d91f1f7abd",
+    "CHANGELOG.md": "5f6130c6d66e0fb73303bdc9cad6a8325a70383fb7914a3f0b9d9342d8190578",
+    "__init__.py": "72fb45033dd690262eedbd3c5a50358a2d3260d7b86a3f5b1996adca8f93ac3e",
     "alltracker/LICENSE": "ab740abe5c34e17963fe4d6a1f68a3dcd35bbc05dc520cf08d7a062c0ea13c79",
     "alltracker/__init__.py": "5354c3910da4daa2fe420fb845e2a19204af24d780b57853039c76bbd7be4deb",
     "alltracker/alltracker.py": "417a8d7251cd1e5a38df6787b47508fcd971aaa43ced6f46cfb841b25fe4dee1",
@@ -44,14 +44,14 @@
     "keyframe.py": "8890633354b6c64c320a37f62ba9d71aabb20ffa78261e50b96cfc096dee902c",
     "labelspace.py": "a9307e82842da3c95ccfceb3edd4d9736d81ae3a395833fd9dbdb206e680a948",
     "level.py": "5e51aaa1678fab33f005c2711f50c1e98debdf48440ea7803772d8aa4bae758e",
-    "lookchecks.py": "dc1d444af45b0fe7d4fe6f33b69eab803edb4989293e40780e820292a13dd395",
+    "lookchecks.py": "b86a0e43c18a4c9b17e07d1fc75909a82e322f980b3750446183a3339d3d7f89",
     "optics.py": "ef19545ae8d457937a1861811fa7f36116dc20d42351348e59ca490852ed3f4f",
     "orbit.py": "b6409bccb2744fd756c644beb7487b11dd6131c1d9e68d5575b54935fb5a6e13",
-    "pipeline.py": "25fc69a78237a63ad2bf7dc7c423e5368fb13b3bb36948b1a22622dfdd02c5fe",
-    "printalpha.py": "61bf225ba734230d4928c8532be9dd1cc13e2914207bf5066afd3ab04c843c9c",
+    "pipeline.py": "176b7f36bd41491eff060e53d789e75564b655bb737bb052da4a48b67fda896c",
+    "printalpha.py": "0fd7e5679c18c76131c5b15df845fab366cbf13584a867b217626ba88b53f2ba",
     "qa.py": "e4425d80628f159806af3964b020ab2b0073dd877041791c3c347c5bc3a6015a",
     "render.py": "341196a16645ec95b084f98a15b295b7ed9410b8c8867e2e2c5628567e441f15",
-    "review.py": "2077465709f332e412518109728ccb908b5cfcd4efd4a66b85a7f7fcec4f069e",
+    "review.py": "0f5de4ff01b3b310e68855c0f5f6684ea5fc9afba7106d53e347271a3b1a9f53",
     "stitch.py": "07e9c3c29dce64991383c162dc368a41d5615d46c4a90b2cc7d96072a6c6cbe0",
     "surface.py": "a190caf436e8ce5f4e597f240bbefe788dae42437d7dffb3bd537b7fbdf2c23b",
     "track.py": "313c8fdc54e64654c42f9cde305ec97c33f2a98cdfe8c86cee7d3088f411da2f",
